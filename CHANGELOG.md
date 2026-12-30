@@ -6,6 +6,11 @@ Format follows Keep a Changelog; versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Shading of a run (`w:rPr/w:shd`) inside a table cell no longer replaces the fill of the whole cell.
+- Visible run shading is not painted yet and is now counted in `unsupportedObjects`, so `--strict` reports it.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

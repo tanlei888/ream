@@ -1095,7 +1095,7 @@ fn count_unsupported_paragraph_shade(doc: &Doc) -> usize {
 }
 
 fn count_unsupported_highlight(doc: &Doc) -> usize {
-    use model::Highlight;
+    use model::{Highlight, ParagraphShade};
     let mut count = 0;
     let mut take = |p: &Paragraph| {
         let has_tab = p.runs.iter().any(|r| r.text.contains('\t'));
@@ -1106,6 +1106,15 @@ fn count_unsupported_highlight(doc: &Doc) -> usize {
                     count += 1
                 }
                 _ => {}
+            }
+            // A drawn highlight covers the shading of the same run.
+            if !matches!(r.format.highlight, Some(Highlight::Rgb(_)))
+                && matches!(
+                    r.format.shade,
+                    Some(ParagraphShade::Solid(_) | ParagraphShade::Unsupported)
+                )
+            {
+                count += 1;
             }
         }
     };

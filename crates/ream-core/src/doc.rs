@@ -56,6 +56,8 @@ struct RunBuild {
     text: String,
     fmt: Format,
     run_rpr: Format,
+    /// `w:shd` of the run itself, which wins over `rStyle` in either element order.
+    direct_shade: Option<ParagraphShade>,
     link: Option<Box<str>>,
     page_ref: Option<Box<str>>,
     page_ref_fmt: Option<PageNumFmt>,
@@ -130,12 +132,26 @@ fn apply_table_cond(table: &mut Table, style_id: Option<&str>, look: TblLook, st
         return;
     };
     let conds = styles.resolve_conds(sid);
-    let tbl_rpr = styles.resolve_over(sid, &Format::default());
+    let mut tbl_rpr = styles.resolve_over(sid, &Format::default());
     let base = styles.resolve_cell_style(sid);
     let (h_size, v_size) = styles.resolve_table(Some(sid)).bands();
+    // Run shading alone is no reason to reapply the other character formatting below:
+    // that would bring back the hyperlink ink and underline suppressed in TOC entries.
+    let tbl_shade = tbl_rpr.shade.take();
     if conds.is_empty() && tbl_rpr == Format::default() && base.is_empty() {
+        if tbl_shade.is_some() {
+            let cells = table.row_items.iter_mut().flat_map(|r| &mut r.cells);
+            for p in cells.flat_map(|c| &mut c.paras) {
+                for r in &mut p.runs {
+                    if r.run_rpr.shade.or(p.para_rpr.shade).is_none() {
+                        r.format.shade = tbl_shade;
+                    }
+                }
+            }
+        }
         return;
     }
+    tbl_rpr.shade = tbl_shade;
     if let Some(row) = table.row_items.first() {
         table.legacy_anchor_l = Some(
             row.cells
@@ -921,6 +937,7 @@ impl State {
                     text: String::new(),
                     fmt: base,
                     run_rpr: Format::default(),
+                    direct_shade: None,
                     link: self.cur_link.clone(),
                     page_ref: None,
                     page_ref_fmt: None,
@@ -982,6 +999,10 @@ impl State {
                             rb.run_rpr.hidden = f.hidden;
                         }
                         rb.run_rpr.highlight = direct_highlight;
+                        if rb.direct_shade.is_some() {
+                            f.shade = rb.direct_shade;
+                            rb.run_rpr.shade = rb.direct_shade;
+                        }
                         rb.fmt = f;
                     }
                 }
@@ -1406,7 +1427,15 @@ impl State {
                             pb.shade = Some(shade);
                         }
                     }
-                } else if !self.in_ppr {
+                } else if self.in_ppr {
+                    // Paragraph mark formatting: there is no text to shade.
+                } else if let Some(rb) = self.run.as_mut() {
+                    if let Some(shade) = parse_paragraph_shade(e) {
+                        rb.direct_shade = Some(shade);
+                        rb.fmt.shade = Some(shade);
+                        rb.run_rpr.shade = Some(shade);
+                    }
+                } else {
                     if let Some(c) = self.tbls.last_mut().and_then(|t| t.cell.as_mut()) {
                         c.shade_explicit = true;
                         c.shade = if attr(e, b"val").as_deref() == Some("nil") {
@@ -2097,11 +2126,19 @@ impl State {
                     }
                     let (num_id, num_ilvl, left_set, first_set) =
                         (pb.num_id, pb.num_ilvl, pb.left_set, pb.first_set);
-                    let para_rpr = pb
+                    let mut para_rpr = pb
                         .style_id
                         .as_deref()
                         .map(|id| styles.resolve_over(id, &Format::default()))
                         .unwrap_or_default();
+                    // A paragraph without a usable `pStyle` has the default style, whose run
+                    // shading wins over a table style like that of an explicit reference.
+                    para_rpr.shade = pb
+                        .style_id
+                        .as_deref()
+                        .filter(|id| styles.kind_of(id) == Some(StyleKind::Paragraph))
+                        .or(styles.default_para.as_deref())
+                        .and_then(|id| styles.resolve_over(id, &Format::default()).shade);
                     let mut p = Paragraph {
                         shade: pb.shade,
                         borders: pb.borders,

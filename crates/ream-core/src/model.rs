@@ -65,6 +65,8 @@ pub struct Format {
     /// 0xRRGGBB
     pub color: Option<u32>,
     pub highlight: Option<Highlight>,
+    /// Run `w:shd`. Not painted: a visible one is counted as unsupported.
+    pub shade: Option<ParagraphShade>,
     pub vert: Option<Vert>,
     /// w:position in half-points: positive raises text off the baseline, size unchanged.
     pub position: Option<i32>,
@@ -100,6 +102,7 @@ impl Format {
         ov!(caps);
         ov!(color);
         ov!(highlight);
+        ov!(shade);
         ov!(vert);
         ov!(position);
         ov!(kern_hp);

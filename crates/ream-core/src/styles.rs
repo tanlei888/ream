@@ -1118,6 +1118,11 @@ pub fn apply_rpr(fmt: &mut Format, name: &[u8], e: &BytesStart<'_>, theme: &Them
         b"strike" => fmt.strike = attr_bool(e),
         b"caps" => fmt.caps = attr_bool(e),
         b"vanish" => fmt.hidden = attr_bool(e),
+        b"shd" => {
+            if let Some(shade) = parse_paragraph_shade(e) {
+                fmt.shade = Some(shade);
+            }
+        }
         b"vertAlign" => {
             fmt.vert = match attr(e, b"val").as_deref() {
                 Some("superscript") => Some(Vert::Superscript),
