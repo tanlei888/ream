@@ -513,7 +513,7 @@ pub struct Cell {
     pub nested_tables: Vec<NestedTable>,
     /// `shd` fill, 0xRRGGBB.
     pub shade: Option<u32>,
-    /// An explicit nil/auto cell fill overrides a style fill.
+    /// An explicit fill or clear/auto overrides a style fill. Word ignores nil.
     pub shade_explicit: bool,
     /// `tcMar` overriding table-level padding, in pt.
     pub pad_l: Option<f32>,

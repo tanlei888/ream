@@ -11,8 +11,8 @@ use crate::model::{
 };
 use crate::numbering::{format_num, NumState, Numbering};
 use crate::styles::{
-    apply_rpr, paragraph_border, parse_paragraph_shade, table_border_stroke, table_cell_spacing,
-    StyleKind, StyleTable, TableProps,
+    apply_rpr, paragraph_border, parse_cell_shade, parse_paragraph_shade, table_border_stroke,
+    table_cell_spacing, StyleKind, StyleTable, TableProps,
 };
 use crate::theme::Theme;
 use crate::xml::{attr, attr_bool, next_text, parse_color, reader, unescape};
@@ -135,8 +135,7 @@ fn apply_table_cond(table: &mut Table, style_id: Option<&str>, look: TblLook, st
     let mut tbl_rpr = styles.resolve_over(sid, &Format::default());
     let base = styles.resolve_cell_style(sid);
     let (h_size, v_size) = styles.resolve_table(Some(sid)).bands();
-    // Run shading alone is no reason to reapply the other character formatting below:
-    // that would bring back the hyperlink ink and underline suppressed in TOC entries.
+    // A shading-only declaration needs no table geometry changes or full format replay.
     let tbl_shade = tbl_rpr.shade.take();
     if conds.is_empty() && tbl_rpr == Format::default() && base.is_empty() {
         if tbl_shade.is_some() {
@@ -527,6 +526,7 @@ struct State {
     tbls: Vec<TblBuild>,
     blocks: Vec<Block>,
     in_ppr: bool,
+    in_tc_pr: bool,
     in_numpr: bool,
     num_state: Option<NumState>,
     in_t: bool,
@@ -596,6 +596,7 @@ impl State {
             tbls: Vec::new(),
             blocks: Vec::new(),
             in_ppr: false,
+            in_tc_pr: false,
             in_pbdr: false,
             in_numpr: false,
             num_state: None,
@@ -680,6 +681,7 @@ impl State {
             b"p" => {
                 // A paragraph without `pStyle` still inherits the default paragraph style.
                 let pd = styles.base_para();
+                let fmt = styles.base_format();
                 self.para = Some(ParaBuild {
                     shade: pd.shade,
                     borders: pd.borders,
@@ -700,8 +702,8 @@ impl State {
                     num_ilvl: pd.num_ilvl,
                     left_set: pd.left_indent.is_some(),
                     first_set: pd.first_indent.is_some(),
-                    fmt: styles.base_format(),
-                    run_base_fmt: styles.base_format(),
+                    fmt: fmt.clone(),
+                    run_base_fmt: fmt,
                     runs: Vec::new(),
                     in_table: !self.tbls.is_empty(),
                     contextual: pd.contextual.unwrap_or(false),
@@ -715,6 +717,7 @@ impl State {
                 });
             }
             b"pPr" => self.in_ppr = true,
+            b"tcPr" => self.in_tc_pr = true,
             b"pStyle" => {
                 if let Some(v) = attr(e, b"val") {
                     if let Some(pb) = self.para.as_mut() {
@@ -973,37 +976,26 @@ impl State {
                             pb.fmt = styles.resolve_over(&v, &pb.fmt);
                         }
                     } else if let Some(rb) = self.run.as_mut() {
-                        let mut f = styles.resolve_over(&v, &rb.fmt);
+                        let mut style = styles.resolve_over(&v, &Format::default());
                         let psid = self.para.as_ref().and_then(|p| p.style_id.as_deref());
+                        // Suppress these properties in the character layer itself.
+                        // Table formatting replays that layer once the grid is known.
                         if styles.suppress_hyperlink_rstyle(psid, &v) {
-                            if let Some(pb) = self.para.as_ref() {
-                                f.color = pb.run_base_fmt.color;
-                                f.underline = pb.run_base_fmt.underline;
-                            }
+                            style.color = None;
+                            style.underline = None;
                         }
                         // Word ignores character-style highlighting, but retains the paragraph's
                         // highlight and explicit run-level overrides.
-                        f.highlight = rb.fmt.highlight;
-                        let direct_highlight = rb.run_rpr.highlight;
+                        style.highlight = None;
                         // Word resolves the last explicit hidden value in the
                         // character style basedOn chain, then toggles a true
                         // declaration against the paragraph's effective value.
-                        let char_hidden = styles.resolve_over(&v, &Format::default()).hidden;
-                        f.hidden = match char_hidden {
-                            Some(true) => Some(!rb.fmt.hidden.unwrap_or(false)),
-                            Some(false) => Some(false),
-                            None => rb.fmt.hidden,
-                        };
-                        rb.run_rpr = styles.resolve_over(&v, &rb.run_rpr);
-                        if char_hidden.is_some() {
-                            rb.run_rpr.hidden = f.hidden;
+                        if style.hidden == Some(true) {
+                            style.hidden = Some(!rb.fmt.hidden.unwrap_or(false));
                         }
-                        rb.run_rpr.highlight = direct_highlight;
-                        if rb.direct_shade.is_some() {
-                            f.shade = rb.direct_shade;
-                            rb.run_rpr.shade = rb.direct_shade;
-                        }
-                        rb.fmt = f;
+                        style.shade = rb.direct_shade.or(style.shade);
+                        rb.fmt.overlay(&style);
+                        rb.run_rpr.overlay(&style);
                     }
                 }
             }
@@ -1435,16 +1427,14 @@ impl State {
                         rb.fmt.shade = Some(shade);
                         rb.run_rpr.shade = Some(shade);
                     }
-                } else {
-                    if let Some(c) = self.tbls.last_mut().and_then(|t| t.cell.as_mut()) {
+                } else if self.in_tc_pr {
+                    // A run property in an SDT's metadata is not a cell property.
+                    if let (Some(c), Some(fill)) = (
+                        self.tbls.last_mut().and_then(|t| t.cell.as_mut()),
+                        parse_cell_shade(e),
+                    ) {
                         c.shade_explicit = true;
-                        c.shade = if attr(e, b"val").as_deref() == Some("nil") {
-                            None
-                        } else {
-                            attr(e, b"fill")
-                                .filter(|v| v != "auto")
-                                .and_then(|v| parse_color(&v))
-                        };
+                        c.shade = fill;
                     }
                 }
             }
@@ -2016,6 +2006,8 @@ impl State {
             }
             b"t" => self.in_t = false,
             b"numPr" => self.in_numpr = false,
+            b"tcPr" => self.in_tc_pr = false,
+            b"rPr" => self.rpr_para = false,
             b"pBdr" => self.in_pbdr = false,
             b"pPr" => {
                 self.in_pbdr = false;
@@ -2133,12 +2125,14 @@ impl State {
                         .unwrap_or_default();
                     // A paragraph without a usable `pStyle` has the default style, whose run
                     // shading wins over a table style like that of an explicit reference.
-                    para_rpr.shade = pb
-                        .style_id
-                        .as_deref()
-                        .filter(|id| styles.kind_of(id) == Some(StyleKind::Paragraph))
-                        .or(styles.default_para.as_deref())
-                        .and_then(|id| styles.resolve_over(id, &Format::default()).shade);
+                    if pb.style_id.as_deref().and_then(|id| styles.kind_of(id))
+                        != Some(StyleKind::Paragraph)
+                    {
+                        para_rpr.shade = styles
+                            .default_para
+                            .as_deref()
+                            .and_then(|id| styles.resolve_over(id, &Format::default()).shade);
+                    }
                     let mut p = Paragraph {
                         shade: pb.shade,
                         borders: pb.borders,
@@ -4187,9 +4181,25 @@ pub fn parse_footnotes(
     links: &HashMap<String, String>,
     numbers: &HashMap<u32, u32>,
 ) -> HashMap<u32, Vec<Block>> {
+    parse_footnotes_with_separator(xml, styles, theme, media, links, numbers).0
+}
+
+/// Layout draws a rule, omitting any other content in the ordinary separator.
+/// Reuse the parsed runs so that hidden text and empty markers do not count.
+/// The continuation separator is separate and may never be used.
+pub(crate) fn parse_footnotes_with_separator(
+    xml: &str,
+    styles: &StyleTable,
+    theme: &Theme,
+    media: &HashMap<String, usize>,
+    links: &HashMap<String, String>,
+    numbers: &HashMap<u32, u32>,
+) -> (HashMap<u32, Vec<Block>>, bool) {
     let mut st = State::new(theme, media, links);
     let mut out = HashMap::new();
     let mut cur: Option<u32> = None;
+    let mut separator = false;
+    let mut omitted = false;
     let mut r = reader(xml);
     while let Ok(ev) = r.read_event() {
         match ev {
@@ -4197,7 +4207,9 @@ pub fn parse_footnotes(
                 let name = e.local_name().as_ref().to_vec();
                 if name == b"footnote" {
                     let id = attr(&e, b"id").and_then(|v| v.parse::<u32>().ok());
-                    let typed = attr(&e, b"type").is_some_and(|v| !v.is_empty() && v != "normal");
+                    let kind = attr(&e, b"type");
+                    separator = kind.as_deref() == Some("separator");
+                    let typed = kind.is_some_and(|v| !v.is_empty() && v != "normal");
                     cur = match id {
                         Some(id) if !typed => numbers.get(&id).copied(),
                         _ => None,
@@ -4229,6 +4241,19 @@ pub fn parse_footnotes(
                 if name == b"footnote" {
                     if let Some(n) = cur.take() {
                         out.insert(n, std::mem::take(&mut st.blocks));
+                    } else if separator {
+                        omitted |= st.blocks.iter().any(|block| match block {
+                            Block::Image(_) | Block::Table(_) => true,
+                            Block::Para(p) => p.runs.iter().any(|run| {
+                                run.format.hidden != Some(true)
+                                    && (run.image.is_some()
+                                        || run.math.is_some()
+                                        || run.text.chars().any(|c| {
+                                            !c.is_whitespace() && !crate::is_layout_mark(c)
+                                        }))
+                            }),
+                            _ => false,
+                        });
                     }
                     st.cur_note = None;
                     continue;
@@ -4239,7 +4264,7 @@ pub fn parse_footnotes(
             _ => {}
         }
     }
-    out
+    (out, omitted)
 }
 
 /// Endnote text blocks of `word/endnotes.xml` keyed by `w:id` (only ids in `marks`, so unreferenced

@@ -102,17 +102,22 @@ impl CellStyleProps {
                 })
             }
             b"shd" => {
-                self.shade = Some(if attr(e, b"val").as_deref() == Some("nil") {
-                    None
-                } else {
-                    attr(e, b"fill")
-                        .filter(|v| v != "auto")
-                        .and_then(|v| parse_color(&v))
-                })
+                if let Some(fill) = parse_cell_shade(e) {
+                    self.shade = Some(fill);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// Word treats nil as an absent cell property. An explicit clear/auto
+/// overrides an inherited fill with no color.
+pub(crate) fn parse_cell_shade(e: &BytesStart<'_>) -> Option<Option<u32>> {
+    if attr(e, b"val").as_deref() == Some("nil") {
+        return None;
+    }
+    Some(attr(e, b"fill").and_then(|s| parse_color(&s)))
 }
 
 /// Declared table properties; unset values inherit and explicit zero/auto wins.
@@ -681,7 +686,7 @@ struct Ctx {
     cur: Option<(String, StyleDef)>,
     /// Active `tblStylePr` region type while collecting its conditional properties.
     cur_cond: Option<(String, CondProps)>,
-    cond_rpr: bool,
+    in_rpr: bool,
     tbl_pr: bool,
     tbl_mar: bool,
     tbl_borders: bool,
@@ -698,9 +703,9 @@ pub fn parse_paragraph_shade(e: &BytesStart<'_>) -> Option<ParagraphShade> {
         return None;
     }
     if val.as_deref() != Some("clear")
-        || attr(e, b"themeFill").is_some()
-        || attr(e, b"themeFillTint").is_some()
-        || attr(e, b"themeFillShade").is_some()
+        // Tint and shade only modify a selected theme color. With no theme
+        // color (including explicit "none"), the ordinary fill still applies.
+        || attr(e, b"themeFill").is_some_and(|v| v != "none")
     {
         return Some(ParagraphShade::Unsupported);
     }
@@ -831,23 +836,16 @@ pub fn apply_ppr(pf: &mut ParaFormat, name: &[u8], e: &BytesStart<'_>) {
     }
 }
 
-fn local_end(q: &[u8]) -> Vec<u8> {
-    match q.iter().rposition(|b| *b == b':') {
-        Some(i) => q[i + 1..].to_vec(),
-        None => q.to_vec(),
-    }
-}
-
 fn on_element(table: &mut StyleTable, ctx: &mut Ctx, name: &[u8], e: &BytesStart<'_>) {
     if name == b"tblStylePr" {
         ctx.cur_cond = attr(e, b"type").map(|ty| (ty, CondProps::default()));
-        ctx.cond_rpr = false;
+        ctx.in_rpr = false;
         return;
     }
     if let Some((_, cp)) = ctx.cur_cond.as_mut() {
         match name {
-            b"rPr" => ctx.cond_rpr = true,
-            _ if ctx.cond_rpr => {
+            b"rPr" => ctx.in_rpr = true,
+            _ if ctx.in_rpr => {
                 let theme = ctx.theme.clone();
                 apply_rpr(&mut cp.fmt, name, e, &theme);
             }
@@ -923,6 +921,9 @@ fn on_element(table: &mut StyleTable, ctx: &mut Ctx, name: &[u8], e: &BytesStart
             ctx.in_ppr = true;
             ctx.in_numpr = false;
         }
+        b"rPr" => ctx.in_rpr = true,
+        // Paragraph-mark shading is neither a paragraph fill nor a run default.
+        b"shd" if ctx.in_ppr && ctx.in_rpr => {}
         b"numPr" if ctx.in_ppr => ctx.in_numpr = true,
         b"numId" if ctx.in_numpr => {
             let v = attr(e, b"val").and_then(|s| s.parse::<u32>().ok());
@@ -1024,7 +1025,7 @@ pub fn parse_styles(xml: &str, theme: &Theme) -> StyleTable {
         in_numpr: false,
         cur: None,
         cur_cond: None,
-        cond_rpr: false,
+        in_rpr: false,
         tbl_pr: false,
         tbl_mar: false,
         tbl_borders: false,
@@ -1035,68 +1036,58 @@ pub fn parse_styles(xml: &str, theme: &Theme) -> StyleTable {
     };
     let mut r = reader(xml);
     while let Ok(ev) = r.read_event() {
-        match ev {
-            Event::Start(e) => {
-                let name = e.local_name().as_ref().to_vec();
-                on_element(&mut table, &mut ctx, &name, &e);
-            }
-            Event::Empty(e) => {
-                if e.local_name().as_ref() != b"tblStylePr" {
-                    let name = e.local_name().as_ref().to_vec();
-                    let cond_rpr = ctx.cond_rpr;
-                    let in_pbdr = ctx.in_pbdr;
-                    let tbl_scope = (ctx.tbl_pr, ctx.tbl_mar, ctx.tbl_borders);
-                    let tc_scope = (ctx.tc_pr, ctx.tc_mar, ctx.tc_borders);
-                    on_element(&mut table, &mut ctx, &name, &e);
-                    ctx.cond_rpr = cond_rpr;
-                    ctx.in_pbdr = in_pbdr;
-                    (ctx.tbl_pr, ctx.tbl_mar, ctx.tbl_borders) = tbl_scope;
-                    (ctx.tc_pr, ctx.tc_mar, ctx.tc_borders) = tc_scope;
+        // Empty property groups must leave exactly the same parser state as
+        // an adjacent start/end pair, including pPr and pPrDefault.
+        let name = match &ev {
+            Event::Start(e) | Event::Empty(e) => {
+                let name = e.local_name().into_inner();
+                on_element(&mut table, &mut ctx, name, e);
+                if matches!(ev, Event::Start(_)) {
+                    continue;
                 }
+                name
             }
-            Event::End(e) => {
-                let name = local_end(e.name().as_ref());
-                match name.as_slice() {
-                    b"tblPr" if ctx.cur_cond.is_none() => ctx.tbl_pr = false,
-                    b"tblCellMar" if ctx.cur_cond.is_none() => ctx.tbl_mar = false,
-                    b"tblBorders" if ctx.cur_cond.is_none() => ctx.tbl_borders = false,
-                    b"tcPr" => ctx.tc_pr = false,
-                    b"tcMar" => ctx.tc_mar = false,
-                    b"tcBorders" => ctx.tc_borders = false,
-                    b"rPrDefault" => ctx.in_defaults = false,
-                    b"pPrDefault" => ctx.in_ppr = false,
-                    b"tblStylePr" => {
-                        if let Some((ty, cp)) = ctx.cur_cond.take() {
-                            if let Some((_, d)) = ctx.cur.as_mut() {
-                                d.conds.insert(ty, cp);
-                            }
-                        }
-                        ctx.cond_rpr = false;
-                    }
-                    b"rPr" => ctx.cond_rpr = false,
-                    b"pBdr" => ctx.in_pbdr = false,
-                    b"pPr" => {
-                        ctx.in_pbdr = false;
-                        ctx.in_ppr = false;
-                        ctx.in_numpr = false;
-                    }
-                    b"numPr" => ctx.in_numpr = false,
-                    b"style" => {
-                        if ctx.depth > 0 {
-                            ctx.depth -= 1;
-                        }
-                        if ctx.depth == 0 {
-                            if let Some((id, d)) = ctx.cur.take() {
-                                if !id.is_empty() {
-                                    table.defs.insert(id, d);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            Event::End(e) => e.local_name().into_inner(),
             Event::Eof => break,
+            _ => continue,
+        };
+        match name {
+            b"tblPr" if ctx.cur_cond.is_none() => ctx.tbl_pr = false,
+            b"tblCellMar" if ctx.cur_cond.is_none() => ctx.tbl_mar = false,
+            b"tblBorders" if ctx.cur_cond.is_none() => ctx.tbl_borders = false,
+            b"tcPr" => ctx.tc_pr = false,
+            b"tcMar" => ctx.tc_mar = false,
+            b"tcBorders" => ctx.tc_borders = false,
+            b"rPrDefault" => ctx.in_defaults = false,
+            b"pPrDefault" => ctx.in_ppr = false,
+            b"tblStylePr" => {
+                if let Some((ty, cp)) = ctx.cur_cond.take() {
+                    if let Some((_, d)) = ctx.cur.as_mut() {
+                        d.conds.insert(ty, cp);
+                    }
+                }
+                ctx.in_rpr = false;
+            }
+            b"rPr" => ctx.in_rpr = false,
+            b"pBdr" => ctx.in_pbdr = false,
+            b"pPr" => {
+                ctx.in_pbdr = false;
+                ctx.in_ppr = false;
+                ctx.in_numpr = false;
+            }
+            b"numPr" => ctx.in_numpr = false,
+            b"style" => {
+                if ctx.depth > 0 {
+                    ctx.depth -= 1;
+                }
+                if ctx.depth == 0 {
+                    if let Some((id, d)) = ctx.cur.take() {
+                        if !id.is_empty() {
+                            table.defs.insert(id, d);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }

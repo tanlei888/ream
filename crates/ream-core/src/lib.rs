@@ -574,8 +574,26 @@ pub fn parse_file(path: &Path) -> Result<Parsed, String> {
                 .map(|(i, id)| (*id, i as u32 + 1))
                 .collect();
             doc.footnote_layout_unmodelled |= !doc::standard_footnote_separators(&fx);
-            doc.footnotes =
-                doc::parse_footnotes(&fx, &styles, &theme, &note_media, &note_links, &numbers);
+            let (notes, omitted_separator) = doc::parse_footnotes_with_separator(
+                &fx,
+                &styles,
+                &theme,
+                &note_media,
+                &note_links,
+                &numbers,
+            );
+            if omitted_separator && !notes.is_empty() {
+                // One separator definition can serve many referenced notes.
+                let mut used = false;
+                visit_block_paras(&doc.blocks, &mut |p| {
+                    used |= p.runs.iter().any(|run| {
+                        run.format.hidden != Some(true)
+                            && run.note.is_some_and(|n| notes.contains_key(&n))
+                    });
+                });
+                unsupported_objects += usize::from(used);
+            }
+            doc.footnotes = notes;
         }
     }
     // Endnotes flow after each section or at document end per `settings.xml` `endnotePr/pos`.
@@ -1094,8 +1112,25 @@ fn count_unsupported_paragraph_shade(doc: &Doc) -> usize {
     n
 }
 
-fn count_unsupported_highlight(doc: &Doc) -> usize {
-    use model::{Highlight, ParagraphShade};
+fn has_background_area(r: &model::Run) -> bool {
+    r.math.is_some()
+        || r.image.is_some()
+        || r.page_ref.is_some()
+        || r.text
+            .chars()
+            .any(|c| matches!(c, '\t' | '\u{2}'..='\u{4}') || !is_layout_mark(c))
+}
+
+fn unsupported_run_background(r: &model::Run) -> bool {
+    !matches!(r.format.highlight, Some(model::Highlight::Rgb(_)))
+        && matches!(
+            r.format.shade,
+            Some(ParagraphShade::Solid(_) | ParagraphShade::Unsupported)
+        )
+}
+
+fn count_unsupported_highlight(doc: &Doc, usage: &layout::StoryUsage) -> usize {
+    use model::Highlight;
     let mut count = 0;
     let mut take = |p: &Paragraph| {
         let has_tab = p.runs.iter().any(|r| r.text.contains('\t'));
@@ -1107,13 +1142,7 @@ fn count_unsupported_highlight(doc: &Doc) -> usize {
                 }
                 _ => {}
             }
-            // A drawn highlight covers the shading of the same run.
-            if !matches!(r.format.highlight, Some(Highlight::Rgb(_)))
-                && matches!(
-                    r.format.shade,
-                    Some(ParagraphShade::Solid(_) | ParagraphShade::Unsupported)
-                )
-            {
+            if unsupported_run_background(r) && has_background_area(r) {
                 count += 1;
             }
         }
@@ -1127,7 +1156,15 @@ fn count_unsupported_highlight(doc: &Doc) -> usize {
     for s in &doc.shapes {
         visit_block_paras(&s.text, &mut take);
     }
-    for h in doc.headers.iter().chain(doc.footers.iter()) {
+    for (h, used) in doc
+        .headers
+        .iter()
+        .zip(&usage.headers)
+        .chain(doc.footers.iter().zip(&usage.footers))
+    {
+        if !used {
+            continue;
+        }
         visit_block_paras(&h.blocks, &mut take);
         for s in &h.shapes {
             visit_block_paras(&s.text, &mut take);
@@ -1137,11 +1174,13 @@ fn count_unsupported_highlight(doc: &Doc) -> usize {
         visit_block_paras(blocks, &mut take);
     }
     visit_block_paras(&doc.endnote_sep, &mut take);
-    visit_block_paras(&doc.endnote_cont_sep, &mut take);
+    if usage.endnote_cont {
+        visit_block_paras(&doc.endnote_cont_sep, &mut take);
+    }
     for blocks in doc.endnotes.values() {
         visit_block_paras(blocks, &mut take);
     }
-    count
+    count + usize::from(usage.partial_soft_hyphen)
 }
 
 /// Remove hidden runs before coverage/font selection/layout. Preserve paragraphs
@@ -1298,7 +1337,6 @@ pub fn convert(
     let t0 = std::time::Instant::now();
     let parsed = parse_file(input)?;
     st.unsupported_objects = parsed.unsupported_objects
-        + count_unsupported_highlight(&parsed.doc)
         + count_unsupported_paragraph_shade(&parsed.doc)
         + count_unsupported_paragraph_borders(&parsed.doc);
     st.revision_parts = parsed.revision_parts;
@@ -1397,7 +1435,14 @@ pub fn convert(
     // Bodies can carry `PAGEREF` fields, whose page number follows from the finished layout:
     // lay out once to learn where bookmarks land, then repeat with the numbers in place.
     let empty = std::collections::HashMap::new();
-    let (first, first_stats) = layout::layout(&parsed.doc, &set, &map, default_pt, &empty);
+    let (first, first_stats, first_usage) = layout::layout_with_body_fields(
+        &parsed.doc,
+        &set,
+        &map,
+        default_pt,
+        &empty,
+        &HashMap::new(),
+    );
     let page_refs_for = |l: &layout::Layout| -> HashMap<Box<str>, layout::PageRef> {
         l.anchors
             .iter()
@@ -1508,7 +1553,7 @@ pub fn convert(
             let mut refs = pages_of.clone();
             let mut seen = vec![(refs.clone(), values.clone())];
             for _ in 0..5 {
-                let (candidate, cs) = layout::layout_with_body_fields(
+                let (candidate, cs, usage) = layout::layout_with_body_fields(
                     &parsed.doc,
                     &set,
                     &map,
@@ -1521,7 +1566,7 @@ pub fn convert(
                     break;
                 };
                 if exact && next_values == values && next_refs == refs {
-                    stabilized = Some((candidate, cs));
+                    stabilized = Some((candidate, cs, usage));
                     break;
                 }
                 if seen
@@ -1536,7 +1581,7 @@ pub fn convert(
             }
         }
     }
-    let (mut layout, lstat) = if let Some(stable) = stabilized {
+    let (mut layout, lstat, usage) = if let Some(stable) = stabilized {
         stable
     } else {
         if !body_fields.is_empty() {
@@ -1545,12 +1590,20 @@ pub fn convert(
             st.unsupported_objects += body_fields.len();
         }
         if pages_of.is_empty() {
-            (first, first_stats)
+            (first, first_stats, first_usage)
         } else {
-            layout::layout(&parsed.doc, &set, &map, default_pt, &pages_of)
+            layout::layout_with_body_fields(
+                &parsed.doc,
+                &set,
+                &map,
+                default_pt,
+                &pages_of,
+                &HashMap::new(),
+            )
         }
     };
     st.layout_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    st.unsupported_objects += count_unsupported_highlight(&parsed.doc, &usage);
     st.pages = lstat.pages;
     st.lines = lstat.lines;
     st.glyphs = lstat.glyphs;

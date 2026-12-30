@@ -491,6 +491,7 @@ pub(crate) fn is_cjk(ch: char) -> bool {
 struct Fonts<'a> {
     /// A positional tab fell back somewhere in this layout pass.
     ptab_partial: std::cell::Cell<bool>,
+    partial_soft_hyphen: std::cell::Cell<bool>,
     body_field_values: HashMap<u32, String>,
     faces: Vec<Option<ttf_parser::Face<'a>>>,
     metrics: Vec<Metrics>,
@@ -572,6 +573,7 @@ impl<'a> Fonts<'a> {
             .collect();
         Fonts {
             ptab_partial: std::cell::Cell::new(false),
+            partial_soft_hyphen: std::cell::Cell::new(false),
             body_field_values: HashMap::new(),
             faces,
             metrics,
@@ -1015,6 +1017,8 @@ fn wrap_runs_profiled(
     let mut pending_newline = false;
     // Nearest break opportunity in the line: glyph index and width there. Latin text breaks only at spaces or hyphens.
     let mut brk: Option<(usize, f32)> = None;
+    // A discretionary hyphen is visible only when this break is taken.
+    let mut soft_hyphen_partial = false;
 
     // Line height takes the largest size in the line, and the font of the leading
     // glyph; missing either inflates cells at the default size and shifts page capacity as rows accumulate.
@@ -1429,6 +1433,8 @@ fn wrap_runs_profiled(
                         color: run.format.color,
                         highlight: run.format.highlight.and_then(|h| h.rgb()),
                     });
+                    soft_hyphen_partial =
+                        crate::unsupported_run_background(run) && !crate::has_background_area(run);
                     brk = Some((glyphs.len(), x));
                 }
                 continue;
@@ -1611,6 +1617,9 @@ fn wrap_runs_profiled(
                     let mut rest = glyphs.split_off(at);
                     let mut left_w = w;
                     if let Some(sh) = glyphs.pop_if(|g| g.ch == '\u{ad}') {
+                        if soft_hyphen_partial {
+                            fonts.partial_soft_hyphen.set(true);
+                        }
                         let hadv = fonts.advance(sh.slot as usize, sh.gid, sh.size);
                         let sh_lh = sh.size * fonts.base_lh[sh.slot as usize];
                         if sh.size > size_max {
@@ -2205,6 +2214,7 @@ struct Ctx {
     en_flow: bool,
     /// `pages.len()` when continuation separator was last placed; `usize::MAX` when unset.
     en_cont_pages_len: usize,
+    used_endnote_cont: bool,
     /// Set when the body's last block was a forced `Block::PageBreak`; keeps the trailing blank page Word emits.
     keep_trailing_break_page: bool,
     /// True when body lines reserve full footnote height (`area`), false when they reserve `min_area`.
@@ -2762,6 +2772,7 @@ impl Ctx {
         if self.en_cont_lines.is_empty() {
             return;
         }
+        self.used_endnote_cont = true;
         for (glyphs, size, dy, _) in &self.en_cont_lines {
             self.stats.glyphs += glyphs.len();
             self.lines.push(Line {
@@ -7274,6 +7285,7 @@ struct FlowSnap {
     fn_carry: Vec<FnLine>,
     en_flow: bool,
     en_cont_pages_len: usize,
+    used_endnote_cont: bool,
     keep_trailing_break_page: bool,
     fn_area_body: bool,
     fn_mode_decided: bool,
@@ -7313,6 +7325,7 @@ impl FlowSnap {
             fn_carry: ctx.fn_carry.clone(),
             en_flow: ctx.en_flow,
             en_cont_pages_len: ctx.en_cont_pages_len,
+            used_endnote_cont: ctx.used_endnote_cont,
             keep_trailing_break_page: ctx.keep_trailing_break_page,
             fn_area_body: ctx.fn_area_body,
             fn_mode_decided: ctx.fn_mode_decided,
@@ -7351,6 +7364,7 @@ impl FlowSnap {
         ctx.fn_carry = self.fn_carry.clone();
         ctx.en_flow = self.en_flow;
         ctx.en_cont_pages_len = self.en_cont_pages_len;
+        ctx.used_endnote_cont = self.used_endnote_cont;
         ctx.keep_trailing_break_page = self.keep_trailing_break_page;
         ctx.fn_area_body = self.fn_area_body;
         ctx.fn_mode_decided = self.fn_mode_decided;
@@ -9097,7 +9111,18 @@ pub fn layout(
     default_pt: f32,
     page_refs: &HashMap<Box<str>, PageRef>,
 ) -> (Layout, Stats) {
-    layout_with_body_fields(doc, set, names, default_pt, page_refs, &HashMap::new())
+    let (layout, stats, _) =
+        layout_with_body_fields(doc, set, names, default_pt, page_refs, &HashMap::new());
+    (layout, stats)
+}
+
+/// Only the final pagination pass determines which optional stories appeared.
+/// A repeated header or separator counts once, regardless of page count.
+pub(crate) struct StoryUsage {
+    pub headers: Vec<bool>,
+    pub footers: Vec<bool>,
+    pub endnote_cont: bool,
+    pub partial_soft_hyphen: bool,
 }
 
 pub(crate) fn layout_with_body_fields(
@@ -9107,8 +9132,8 @@ pub(crate) fn layout_with_body_fields(
     default_pt: f32,
     page_refs: &HashMap<Box<str>, PageRef>,
     body_values: &HashMap<u32, String>,
-) -> (Layout, Stats) {
-    let (first, mut stats, mut plan) =
+) -> (Layout, Stats, StoryUsage) {
+    let (first, mut stats, mut plan, usage) =
         layout_once(doc, set, names, default_pt, page_refs, &[], body_values);
     let count = doc
         .shapes
@@ -9116,7 +9141,7 @@ pub(crate) fn layout_with_body_fields(
         .filter(|s| s.wrap_top_bottom.is_some() || s.wrap_square.is_some())
         .count();
     if count == 0 {
-        return (first, stats);
+        return (first, stats, usage);
     }
     let supported = doc.sections.len() <= 1
         && doc.footnotes.is_empty()
@@ -9129,16 +9154,16 @@ pub(crate) fn layout_with_body_fields(
         });
     if !supported || plan.len() != count {
         stats.partial_shapes += count;
-        return (first, stats);
+        return (first, stats, usage);
     }
     // The anchor page can change after exclusion. A small deterministic fixed
     // point loop is safer than keeping a stale exclusion on the previous page.
     let mut seen = vec![plan.clone()];
     for _ in 0..4 {
-        let (candidate, candidate_stats, next) =
+        let (candidate, candidate_stats, next, candidate_usage) =
             layout_once(doc, set, names, default_pt, page_refs, &plan, body_values);
         if next == plan {
-            return (candidate, candidate_stats);
+            return (candidate, candidate_stats, candidate_usage);
         }
         if next.len() != count || seen.contains(&next) {
             break;
@@ -9147,7 +9172,7 @@ pub(crate) fn layout_with_body_fields(
         plan = next;
     }
     stats.partial_shapes += count;
-    (first, stats)
+    (first, stats, usage)
 }
 
 fn layout_once(
@@ -9158,7 +9183,7 @@ fn layout_once(
     page_refs: &HashMap<Box<str>, PageRef>,
     bands: &[WrapBand],
     body_values: &HashMap<u32, String>,
-) -> (Layout, Stats, Vec<WrapBand>) {
+) -> (Layout, Stats, Vec<WrapBand>, StoryUsage) {
     let mut fonts = Fonts::new(set, names);
     fonts.body_field_values = body_values.clone();
     let ascent: Vec<f32> = fonts.metrics.iter().map(|m| m.ascent).collect();
@@ -9223,6 +9248,7 @@ fn layout_once(
                 en_cont_after: 0.0,
                 en_flow: false,
                 en_cont_pages_len: usize::MAX,
+                used_endnote_cont: false,
                 keep_trailing_break_page: false,
                 fn_area_body: false,
                 fn_mode_decided: false,
@@ -9971,6 +9997,7 @@ fn layout_once(
         en_cont_after,
         en_flow: false,
         en_cont_pages_len: usize::MAX,
+        used_endnote_cont: false,
         keep_trailing_break_page: false,
         fn_area_body: true,
         fn_mode_decided: false,
@@ -10074,6 +10101,12 @@ fn layout_once(
     if trailing_empty_sect && doc.endnote_order.is_empty() {
         ctx.keep_trailing_break_page = true;
     }
+    let mut usage = StoryUsage {
+        headers: vec![false; doc.headers.len()],
+        footers: vec![false; doc.footers.len()],
+        endnote_cont: ctx.used_endnote_cont,
+        partial_soft_hyphen: false,
+    };
     let (mut pages, mut stats) = ctx.finish();
     // Audit actual body glyphs where a square exclusion was planned, including
     // paragraphs carried onto this page by ordinary pagination. Strict mode must
@@ -10328,6 +10361,7 @@ fn layout_once(
         if let Some(k) =
             sec.and_then(|s| pick(s.header_slot, s.title_pg, p.first_of_sec, p.page_num))
         {
+            usage.headers[k] = true;
             let RegionResult {
                 lines: ls,
                 images: im,
@@ -10403,6 +10437,7 @@ fn layout_once(
         if let Some(k) =
             sec.and_then(|s| pick(s.footer_slot, s.title_pg, p.first_of_sec, p.page_num))
         {
+            usage.footers[k] = true;
             let RegionResult {
                 lines: mut ls,
                 images: mut im,
@@ -10479,6 +10514,7 @@ fn layout_once(
         dedup_rule_rects(&mut page.rects);
     }
     stats.partial_tabs += usize::from(fonts.ptab_partial.get());
+    usage.partial_soft_hyphen = fonts.partial_soft_hyphen.get();
     (
         Layout {
             pages,
@@ -10488,6 +10524,7 @@ fn layout_once(
         },
         stats,
         next_bands,
+        usage,
     )
 }
 
