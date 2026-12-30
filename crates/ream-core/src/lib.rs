@@ -1122,14 +1122,20 @@ fn has_background_area(r: &model::Run) -> bool {
 }
 
 fn unsupported_run_background(r: &model::Run) -> bool {
-    !matches!(r.format.highlight, Some(model::Highlight::Rgb(_)))
-        && matches!(
-            r.format.shade,
-            Some(ParagraphShade::Solid(_) | ParagraphShade::Unsupported)
-        )
+    if matches!(r.format.highlight, Some(model::Highlight::Rgb(_))) {
+        return false;
+    }
+    match r.format.shade {
+        Some(ParagraphShade::Unsupported) => true,
+        // Tab advances and inline objects don't always have a text glyph.
+        Some(ParagraphShade::Solid(_)) => {
+            r.text.contains('\t') || r.image.is_some() || r.math.is_some()
+        }
+        _ => false,
+    }
 }
 
-fn count_unsupported_highlight(doc: &Doc, usage: &layout::StoryUsage) -> usize {
+fn count_unsupported_text_backgrounds(doc: &Doc, usage: &layout::StoryUsage) -> usize {
     use model::Highlight;
     let mut count = 0;
     let mut take = |p: &Paragraph| {
@@ -1603,7 +1609,7 @@ pub fn convert(
         }
     };
     st.layout_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    st.unsupported_objects += count_unsupported_highlight(&parsed.doc, &usage);
+    st.unsupported_objects += count_unsupported_text_backgrounds(&parsed.doc, &usage);
     st.pages = lstat.pages;
     st.lines = lstat.lines;
     st.glyphs = lstat.glyphs;

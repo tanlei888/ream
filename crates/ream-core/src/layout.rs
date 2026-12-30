@@ -102,6 +102,7 @@ pub struct Glyph {
     pub note: u16,
     /// Text fill color 0xRRGGBB; `None` paints default black.
     pub color: Option<u32>,
+    /// Effective text background (highlight or solid run shading), 0xRRGGBB.
     pub highlight: Option<u32>,
 }
 
@@ -1146,6 +1147,7 @@ fn wrap_runs_profiled(
             .unwrap_or(NO_NOTE);
         let link = run.link.as_deref().map(|u| links.id(u)).unwrap_or(u16::MAX);
         let text = rendered_field_text(run, refs, &fonts.body_field_values, nums);
+        let background = run.format.text_background();
         for (ci, ch) in text.chars().enumerate() {
             if ch == '\n' {
                 pending_newline = true;
@@ -1371,7 +1373,7 @@ fn wrap_runs_profiled(
                                             pos_rise: 0.0,
                                             note: NO_NOTE,
                                             color: run.format.color,
-                                            highlight: run.format.highlight.and_then(|h| h.rgb()),
+                                            highlight: background,
                                         });
                                     }
                                 }
@@ -1396,7 +1398,7 @@ fn wrap_runs_profiled(
                                             pos_rise: 0.0,
                                             note: NO_NOTE,
                                             color: run.format.color,
-                                            highlight: run.format.highlight.and_then(|h| h.rgb()),
+                                            highlight: background,
                                         });
                                     }
                                 }
@@ -1431,7 +1433,7 @@ fn wrap_runs_profiled(
                         pos_rise,
                         note,
                         color: run.format.color,
-                        highlight: run.format.highlight.and_then(|h| h.rgb()),
+                        highlight: background,
                     });
                     soft_hyphen_partial =
                         crate::unsupported_run_background(run) && !crate::has_background_area(run);
@@ -1764,7 +1766,7 @@ fn wrap_runs_profiled(
                 pos_rise,
                 note,
                 color: run.format.color,
-                highlight: run.format.highlight.and_then(|h| h.rgb()),
+                highlight: background,
             });
             // Break before a space and drop it; Han characters and hyphens break after.
             if hanging {

@@ -1,4 +1,7 @@
 mod common;
+#[path = "common/pdf_ops.rs"]
+mod pdf_ops;
+use pdf_ops::page_streams;
 use ream_core::{
     doc::parse_document,
     model::*,
@@ -194,11 +197,11 @@ fn default_paragraph_style_shading_wins_over_the_table_style() {
 }
 
 #[test]
-fn visible_run_shading_is_counted_until_it_is_painted() {
+fn visible_run_shading_is_painted_or_reported() {
     let Some(font) = common::font_path() else {
         return;
     };
-    let count = |name: &str, body: &str| {
+    let render = |name: &str, body: &str| {
         let base = std::env::temp_dir().join(format!("ream-run-shd-{name}-{}", std::process::id()));
         let (src, out) = (base.with_extension("docx"), base.with_extension("pdf"));
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&src).unwrap());
@@ -210,26 +213,89 @@ fn visible_run_shading_is_counted_until_it_is_painted() {
         write!(zip, r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#).unwrap();
         zip.finish().unwrap();
         let st = ream_core::convert(&src, &out, &font, 10.5, true).unwrap();
+        let pdf = std::fs::read(&out).unwrap();
+        let ops = page_streams(&pdf);
+        assert!(ops.contains(" Tf"), "{name}: missing PDF text");
         let _ = std::fs::remove_file(src);
         let _ = std::fs::remove_file(out);
-        st.unsupported_objects
+        (st.unsupported_objects, ops)
     };
     let run = |pr: &str| format!("<w:p><w:r><w:rPr>{pr}</w:rPr><w:t>A</w:t></w:r></w:p>");
-    assert_eq!(count("plain", &run("")), 0);
+    let yellow = "1.000 1.000 0.000 rg ";
+    let red = "1.000 0.000 0.000 rg ";
+    let shd = r#"<w:shd w:val="clear" w:fill="FFFF00"/>"#;
+    let (plain_count, plain) = render("plain", &run(""));
+    assert_eq!(plain_count, 0);
     assert_eq!(
-        count("auto", &run(r#"<w:shd w:val="clear" w:fill="auto"/>"#)),
-        0
+        render("auto", &run(r#"<w:shd w:val="clear" w:fill="auto"/>"#)),
+        (0, plain.clone())
+    );
+    let (count, solid) = render("solid", &run(shd));
+    assert_eq!(count, 0);
+    assert_ne!(plain, solid);
+    assert!(solid.contains(yellow));
+    assert_eq!(
+        render("highlight", &run(r#"<w:highlight w:val="yellow"/>"#)),
+        (0, solid)
+    );
+    let (count, cell_ops) = render("cell", &cell("", RUN_YELLOW));
+    assert_eq!(count, 0);
+    let band = cell_ops
+        .split_once(yellow)
+        .expect("missing yellow run in cell")
+        .1;
+    let width: f32 = band.split_whitespace().nth(2).unwrap().parse().unwrap();
+    assert!(
+        width > 0.0 && width < 30.0,
+        "only the letter A should be shaded"
+    );
+    let (count, covered) = render(
+        "covered",
+        &run(&format!(r#"<w:highlight w:val="red"/>{shd}"#)),
+    );
+    assert_eq!(count, 0);
+    assert!(covered.contains(red) && !covered.contains(yellow));
+    let (count, pattern) = render(
+        "pattern",
+        &run(r#"<w:shd w:val="pct20" w:fill="FFFF00" w:color="0000FF"/>"#),
+    );
+    assert_eq!(count, 1);
+    assert!(!pattern.contains(yellow));
+}
+
+#[test]
+fn run_fill_resolves_foreground_and_theme_before_cached_rgb() {
+    let background = |attrs: &str| {
+        let d = parse(
+            &format!("<w:p><w:r><w:rPr><w:shd {attrs}/></w:rPr><w:t>A</w:t></w:r></w:p>"),
+            "",
+        );
+        let value = d.paragraphs().next().unwrap().runs[0].format.shade;
+        value
+    };
+    use ParagraphShade::{Solid, Unsupported};
+    assert_eq!(
+        background(r#"w:val="solid" w:fill="00FF00" w:color="FF0000""#),
+        Some(Solid(0xff0000))
     );
     assert_eq!(
-        count("solid", &run(r#"<w:shd w:val="clear" w:fill="FFFF00"/>"#)),
-        1
+        background(r#"w:val="clear" w:themeFill="accent1" w:fill="FFFF00""#),
+        Some(Solid(0x4472c4))
     );
-    assert_eq!(count("cell", &cell("", RUN_YELLOW)), 1);
     assert_eq!(
-        count(
-            "covered",
-            &run(r#"<w:highlight w:val="red"/><w:shd w:val="clear" w:fill="FFFF00"/>"#)
-        ),
-        0
+        background(r#"w:val="clear" w:themeFill="none" w:fill="FFFF00""#),
+        Some(Solid(0xffff00))
+    );
+    assert_eq!(
+        background(r#"w:val="clear" w:themeFill="accent2" w:themeFillShade="00""#),
+        Some(Solid(0))
+    );
+    assert_eq!(
+        background(r#"w:val="clear" w:themeFill="accent2" w:themeFillTint="00""#),
+        Some(Solid(0xffffff))
+    );
+    assert_eq!(
+        background(r#"w:val="clear" w:themeFill="unknown""#),
+        Some(Unsupported)
     );
 }

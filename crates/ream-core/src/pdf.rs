@@ -1114,7 +1114,7 @@ pub(crate) fn write_pdf_report(
         let paint_lines = |cs: &mut String, lines: &[crate::layout::Line]| {
             let mut decos: Vec<(f32, f32, f32, f32, f32, u32)> = Vec::new();
             let mut cur_color = 0u32;
-            // Paint highlight bands before any text, using the final justified positions
+            // Paint text backgrounds before any text, using the final justified positions
             // and the actual line-box height, not the individual glyph's font size.
             for line in lines {
                 let Some([top, bottom]) = line.box_offsets else {

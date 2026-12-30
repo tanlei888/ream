@@ -301,39 +301,46 @@ impl TableProps {
     }
 }
 
-/// Resolve WordprocessingML theme aliases. Explicit RGB is the fallback;
-/// Word supplies the effective cached RGB for most tinted theme borders.
-fn border_color(e: &BytesStart<'_>, theme: &Theme) -> u32 {
-    let cached = attr(e, b"color").and_then(|s| parse_color(&s));
-    let key = attr(e, b"themeColor");
-    let base = key.as_deref().and_then(|v| {
-        theme.scheme_color(match v {
-            "dark1" | "text1" => "dk1",
-            "light1" | "background1" => "lt1",
-            "dark2" | "text2" => "dk2",
-            "light2" | "background2" => "lt2",
-            "hyperlink" => "hlink",
-            "followedHyperlink" => "folHlink",
-            x => x,
-        })
-    });
-    let tint = attr(e, b"themeTint").and_then(|s| u8::from_str_radix(&s, 16).ok());
-    let shade = attr(e, b"themeShade").and_then(|s| u8::from_str_radix(&s, 16).ok());
-    if let Some(rgb) = base {
-        if tint.is_some() || shade.is_some() {
-            let (h, s, mut l) = crate::doc::rgb_to_hsl(rgb);
-            if let Some(t) = tint {
-                l = 1.0 - (1.0 - l) * (t as f32 / 255.0);
-            }
-            if let Some(t) = shade {
-                l *= t as f32 / 255.0;
-            }
-            return crate::doc::pack_rgb_channels(crate::doc::hsl_to_rgb(h, s, l));
-        }
-        rgb
+/// Resolve the foreground or background through the Word theme aliases.
+/// A real theme color supersedes cached RGB. A tint or shade cannot select
+/// a theme color by itself.
+fn word_theme_color(e: &BytesStart<'_>, theme: &Theme, fill: bool) -> Option<u32> {
+    let (color, tint, shade): (&[u8], &[u8], &[u8]) = if fill {
+        (b"themeFill", b"themeFillTint", b"themeFillShade")
     } else {
-        cached.unwrap_or(0)
+        (b"themeColor", b"themeTint", b"themeShade")
+    };
+    let key = attr(e, color)?;
+    let rgb = theme.scheme_color(match key.as_str() {
+        "dark1" | "text1" => "dk1",
+        "light1" | "background1" => "lt1",
+        "dark2" | "text2" => "dk2",
+        "light2" | "background2" => "lt2",
+        "hyperlink" => "hlink",
+        "followedHyperlink" => "folHlink",
+        x => x,
+    })?;
+    let modifier = |k| attr(e, k).and_then(|s| u8::from_str_radix(&s, 16).ok());
+    let (tint, shade) = (modifier(tint), modifier(shade));
+    if tint.is_none() && shade.is_none() {
+        return Some(rgb);
     }
+    let (h, s, mut l) = crate::doc::rgb_to_hsl(rgb);
+    if let Some(t) = tint {
+        l = 1.0 - (1.0 - l) * (t as f32 / 255.0);
+    }
+    if let Some(t) = shade {
+        l *= t as f32 / 255.0;
+    }
+    Some(crate::doc::pack_rgb_channels(crate::doc::hsl_to_rgb(
+        h, s, l,
+    )))
+}
+
+fn border_color(e: &BytesStart<'_>, theme: &Theme) -> u32 {
+    word_theme_color(e, theme, false)
+        .or_else(|| attr(e, b"color").and_then(|s| parse_color(&s)))
+        .unwrap_or(0)
 }
 
 pub(crate) fn table_border_stroke(e: &BytesStart<'_>, theme: &Theme) -> BorderStroke {
@@ -694,6 +701,29 @@ struct Ctx {
     tc_mar: bool,
     tc_borders: bool,
     depth: usize,
+}
+
+/// A clear pattern shows the fill. A 100% solid pattern shows the foreground.
+/// Keep other patterns visible to strict diagnostics, including unresolved colors.
+pub(crate) fn parse_run_shade(e: &BytesStart<'_>, theme: &Theme) -> Option<ParagraphShade> {
+    use ParagraphShade::{Solid, Unsupported};
+    match attr(e, b"val").as_deref() {
+        Some("clear") => {
+            if let Some(rgb) = word_theme_color(e, theme, true) {
+                Some(Solid(rgb))
+            } else {
+                parse_paragraph_shade(e)
+            }
+        }
+        Some("solid") => Some(
+            word_theme_color(e, theme, false)
+                .or_else(|| attr(e, b"color").and_then(|s| parse_color(&s)))
+                .map(Solid)
+                .unwrap_or(Unsupported),
+        ),
+        Some("nil") => None,
+        _ => Some(Unsupported),
+    }
 }
 
 /// Word nil leaves an inherited backdrop unchanged; clear/auto removes it.
@@ -1110,7 +1140,7 @@ pub fn apply_rpr(fmt: &mut Format, name: &[u8], e: &BytesStart<'_>, theme: &Them
         b"caps" => fmt.caps = attr_bool(e),
         b"vanish" => fmt.hidden = attr_bool(e),
         b"shd" => {
-            if let Some(shade) = parse_paragraph_shade(e) {
+            if let Some(shade) = parse_run_shade(e, theme) {
                 fmt.shade = Some(shade);
             }
         }

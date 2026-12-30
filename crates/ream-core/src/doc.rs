@@ -11,8 +11,8 @@ use crate::model::{
 };
 use crate::numbering::{format_num, NumState, Numbering};
 use crate::styles::{
-    apply_rpr, paragraph_border, parse_cell_shade, parse_paragraph_shade, table_border_stroke,
-    table_cell_spacing, StyleKind, StyleTable, TableProps,
+    apply_rpr, paragraph_border, parse_cell_shade, parse_paragraph_shade, parse_run_shade,
+    table_border_stroke, table_cell_spacing, StyleKind, StyleTable, TableProps,
 };
 use crate::theme::Theme;
 use crate::xml::{attr, attr_bool, next_text, parse_color, reader, unescape};
@@ -1422,7 +1422,7 @@ impl State {
                 } else if self.in_ppr {
                     // Paragraph mark formatting: there is no text to shade.
                 } else if let Some(rb) = self.run.as_mut() {
-                    if let Some(shade) = parse_paragraph_shade(e) {
+                    if let Some(shade) = parse_run_shade(e, &self.theme) {
                         rb.direct_shade = Some(shade);
                         rb.fmt.shade = Some(shade);
                         rb.run_rpr.shade = Some(shade);

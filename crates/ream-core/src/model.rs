@@ -65,7 +65,7 @@ pub struct Format {
     /// 0xRRGGBB
     pub color: Option<u32>,
     pub highlight: Option<Highlight>,
-    /// Run `w:shd`. Not painted: a visible one is counted as unsupported.
+    /// Run shading, underneath any active text highlight.
     pub shade: Option<ParagraphShade>,
     pub vert: Option<Vert>,
     /// w:position in half-points: positive raises text off the baseline, size unchanged.
@@ -78,6 +78,15 @@ pub struct Format {
 }
 
 impl Format {
+    /// The highlight takes precedence even when it is inherited. An explicit
+    /// "none" highlight exposes the run shading again.
+    pub(crate) fn text_background(&self) -> Option<u32> {
+        match (self.highlight, self.shade) {
+            (Some(Highlight::Rgb(rgb)), _) | (_, Some(ParagraphShade::Solid(rgb))) => Some(rgb),
+            _ => None,
+        }
+    }
+
     /// Overwrite fields set in `other`.
     pub fn overlay(&mut self, other: &Format) {
         if other.font_ea.is_some() {
