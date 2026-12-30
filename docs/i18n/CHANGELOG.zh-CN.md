@@ -6,10 +6,24 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### 新增
+
+- 绘制文字范围内的纯色底纹，支持显式 RGB、主题填充及其明暗调整。高亮优先于底纹，直接格式优先于样式继承，与 XML 先后顺序无关。
+- `--strict` 会报告尚未支持的图案底纹、未完整绘制的制表符底纹和被省略的自定义脚注分隔符内容。
+
 ### 修复
 
-- 表格单元格内的文字底纹（`w:rPr/w:shd`）不再覆盖整个单元格的底色。
-- 可见的文字底纹尚未绘制，现计入 `unsupportedObjects`，`--strict` 会报告。
+- 隔离文字、段落和单元格底纹。空属性组不再影响同级属性，单元格的 `nil` 保留继承底色。
+- 避免表格样式使目录项意外恢复链接颜色和下划线。
+- 仅检查实际启用的页眉、页脚和尾注续页分隔符中的文字底纹。消除换行符、未断行的软连字符、没有有效主题色的 `clear/auto` 导致的误报。
+
+### Rust API
+
+- `ream_core::model::Format` 增加 `shade: Option<ParagraphShade>` 字段。原来逐字段初始化的代码需要补上 `shade: None` 或使用 `..Default::default()`，穷尽解构需加入 `shade` 或 `..`。`Glyph.highlight` 表示实际绘制的文字背景色。
+
+感谢 [@sergio12S](https://github.com/sergio12S) 提交 [Issue #1](https://github.com/tanlei888/ream/issues/1)，并在 [PR #2](https://github.com/tanlei888/ream/pull/2) 中贡献底纹解析和诊断修复。
 
 ## [0.2.0] - 2026-12-26
 

@@ -6,10 +6,24 @@ Format follows Keep a Changelog; versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- Render solid run shading behind text, including explicit RGB, theme fills and their tint or shade. Highlights take precedence. Direct formatting overrides inherited shading in either XML order.
+- Report unsupported patterns, incomplete tab backgrounds and omitted custom footnote separator content in `--strict` mode.
+
 ### Fixed
 
-- Shading of a run (`w:rPr/w:shd`) inside a table cell no longer replaces the fill of the whole cell.
-- Visible run shading is not painted yet and is now counted in `unsupportedObjects`, so `--strict` reports it.
+- Keep character, paragraph and cell shading separate. An empty property group no longer captures its sibling's properties. A cell with `nil` keeps its inherited fill.
+- Avoid changing the color or underline of TOC entries when applying table styles.
+- Only count unsupported text backgrounds in selected headers, footers and endnote continuation separators. Line breaks, unused soft hyphens and `clear/auto` without an effective theme color no longer produce spurious omissions.
+
+### Rust API
+
+- `ream_core::model::Format` gains `shade: Option<ParagraphShade>`. Add `shade: None` to complete literals or use `..Default::default()`. Include `shade` or `..` in exhaustive patterns. `Glyph.highlight` carries the effective text background.
+
+Thanks to [@sergio12S](https://github.com/sergio12S) for reporting [#1](https://github.com/tanlei888/ream/issues/1) and contributing the parsing and diagnostic fixes in [#2](https://github.com/tanlei888/ream/pull/2).
 
 ## [0.2.0] - 2026-12-26
 

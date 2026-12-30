@@ -9,7 +9,7 @@ cargo install ream-cli --locked
 ream --version
 ```
 
-The installed executable is named `ream`. The [GitHub Releases](https://github.com/tanlei888/ream/releases) page provides verified Windows, Linux and macOS binaries. The prebuilt v0.2.0 executables are under 2 MiB; locally compiled Cargo installations may differ in size and runtime linkage.
+The installed executable is named `ream`. The [GitHub Releases](https://github.com/tanlei888/ream/releases) page provides verified Windows, Linux and macOS binaries. The release build checks a 2 MiB limit for each executable. Local Cargo installations may differ in size and runtime linkage.
 
 ## Usage
 

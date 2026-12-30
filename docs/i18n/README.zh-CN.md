@@ -85,7 +85,7 @@ cargo install ream-cli --locked
 ream --version
 ```
 
-安装后的可执行文件名为 `ream`；集成 Rust 库可使用 `cargo add ream-core`。[v0.2.0 预构建发行包](https://github.com/tanlei888/ream/releases/tag/v0.2.0) 的可执行文件全部通过 2 MiB 体积门槛；本地 Cargo 构建的体积与链接方式可能不同。
+安装后的可执行文件名为 `ream`。集成 Rust 库可使用 `cargo add ream-core`。可直接下载 [GitHub 最新预构建发行包](https://github.com/tanlei888/ream/releases/latest)。本地 Cargo 构建的体积与链接方式可能不同。
 
 ### 构建
 

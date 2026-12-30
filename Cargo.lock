@@ -138,14 +138,14 @@ dependencies = [
 
 [[package]]
 name = "ream-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ream-core",
 ]
 
 [[package]]
 name = "ream-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide",
  "quick-xml",

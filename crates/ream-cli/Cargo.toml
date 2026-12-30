@@ -12,7 +12,7 @@ readme = "README.md"
 include = ["Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "src/**"]
 
 [dependencies]
-ream-core = { version = "0.2.0", path = "../ream-core" }
+ream-core = { version = "0.3.0", path = "../ream-core" }
 
 [[bin]]
 name = "ream"
