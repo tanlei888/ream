@@ -269,7 +269,14 @@ fn part_resources(
     })
 }
 
+/// Default interval in points when settings omit w:defaultTabStop (720 twips).
+pub const DEFAULT_TAB_PT: f32 = 36.0;
+
 pub fn parse_file(path: &Path) -> Result<Parsed, String> {
+    parse_with_tab_stop(path, DEFAULT_TAB_PT)
+}
+
+fn parse_with_tab_stop(path: &Path, fallback_tab_pt: f32) -> Result<Parsed, String> {
     let mut c = container::Container::open(path).map_err(|e| e.to_string())?;
     let mut revision_diagnostics = revisions::Diagnostics::default();
     let root = Relationships::read(&mut c, "")?;
@@ -355,7 +362,7 @@ pub fn parse_file(path: &Path) -> Result<Parsed, String> {
             s
         }
     };
-    // Default tab interval: take `defaultTabStop` from `settings.xml`, else 720 twips.
+    // An explicit document setting always wins over the application fallback.
     // `evenAndOddHeaders` lives in the same file, so this pass reads both.
     let (
         default_tab,
@@ -367,7 +374,7 @@ pub fn parse_file(path: &Path) -> Result<Parsed, String> {
     ) = match &settings_xml {
         Some(x) => {
             let mut r = xml::reader(x);
-            let mut v = 36.0f32;
+            let mut v = fallback_tab_pt;
             let mut tab_done = false;
             let mut even = false;
             let mut compat = 14u32;
@@ -432,7 +439,10 @@ pub fn parse_file(path: &Path) -> Result<Parsed, String> {
                         }
                     }
                     b"defaultTabStop" if !tab_done => {
-                        if let Some(p) = xml::attr(&e, b"val").and_then(|s| s.parse::<f32>().ok()) {
+                        if let Some(p) = xml::attr(&e, b"val")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|p| p.is_finite() && *p >= 1.0)
+                        {
                             v = p / 20.0;
                         }
                         tab_done = true;
@@ -456,7 +466,7 @@ pub fn parse_file(path: &Path) -> Result<Parsed, String> {
                 margin_lane_allowed,
             )
         }
-        None => (36.0, false, 14, false, false, true),
+        None => (fallback_tab_pt, false, 14, false, false, true),
     };
 
     let links = rels.links();
@@ -573,8 +583,7 @@ pub fn parse_file(path: &Path) -> Result<Parsed, String> {
                 .enumerate()
                 .map(|(i, id)| (*id, i as u32 + 1))
                 .collect();
-            doc.footnote_layout_unmodelled |= !doc::standard_footnote_separators(&fx);
-            let (notes, omitted_separator) = doc::parse_footnotes_with_separator(
+            let notes = doc::parse_footnotes_with_separator(
                 &fx,
                 &styles,
                 &theme,
@@ -582,18 +591,9 @@ pub fn parse_file(path: &Path) -> Result<Parsed, String> {
                 &note_links,
                 &numbers,
             );
-            if omitted_separator && !notes.is_empty() {
-                // One separator definition can serve many referenced notes.
-                let mut used = false;
-                visit_block_paras(&doc.blocks, &mut |p| {
-                    used |= p.runs.iter().any(|run| {
-                        run.format.hidden != Some(true)
-                            && run.note.is_some_and(|n| notes.contains_key(&n))
-                    });
-                });
-                unsupported_objects += usize::from(used);
-            }
-            doc.footnotes = notes;
+            doc.footnote_layout_unmodelled |= notes.unmodelled;
+            doc.footnote_separators = notes.separators;
+            doc.footnotes = notes.notes;
         }
     }
     // Endnotes flow after each section or at document end per `settings.xml` `endnotePr/pos`.
@@ -850,7 +850,11 @@ fn collect_fonts(doc: &Doc, defaults: &Format, out: &mut BTreeSet<String>) {
             });
         }
     }
-    for blocks in doc.footnotes.values() {
+    for blocks in doc
+        .footnotes
+        .values()
+        .chain(doc.footnote_separators.iter().flat_map(|s| s.stories()))
+    {
         visit_block_paras(blocks, &mut |p| {
             for r in &p.runs {
                 take(&r.format);
@@ -985,8 +989,7 @@ fn count_unsupported_paragraph_borders(doc: &Doc) -> usize {
             || p.keep_lines
             || p.keep_next
             || p.page_break_before
-            || p.shade
-                .is_some_and(|s| matches!(s, ParagraphShade::Solid(_)))
+            || p.shade.as_ref().is_some_and(ParagraphShade::is_paint)
             || p.runs.iter().any(|r| r.note.is_some() || r.image.is_some())
         {
             n += 1;
@@ -1042,72 +1045,74 @@ fn count_unsupported_paragraph_borders(doc: &Doc) -> usize {
     }
     n
 }
-fn count_unsupported_paragraph_shade(doc: &Doc) -> usize {
-    let mut n = 0;
-    let mut take = |p: &Paragraph| {
-        if p.shade == Some(ParagraphShade::Unsupported) {
-            n += 1;
-        }
-    };
-    for p in doc.paragraphs() {
-        take(p);
-    }
-    for t in doc.tables() {
-        visit_table_paras(t, &mut take);
-    }
-    for s in &doc.shapes {
-        visit_block_paras(&s.text, &mut take);
-    }
-    for h in doc.headers.iter().chain(doc.footers.iter()) {
-        visit_block_paras(&h.blocks, &mut take);
-        for s in &h.shapes {
-            visit_block_paras(&s.text, &mut take);
-        }
-    }
-    // Actual simple footnote paragraph bands are painted on their final
-    // laid-out fragments. Notes with unsupported story structures or patterns
-    // still surface omissions, as do unverified endnote/separator stories.
-    for blocks in doc.footnotes.values() {
-        for b in blocks {
-            match b {
-                Block::Para(p)
-                    if p.shade == Some(ParagraphShade::Unsupported)
-                        || (matches!(p.shade, Some(ParagraphShade::Solid(_)))
-                            && (!matches!(p.align, Align::Left | Align::Justify)
-                                || p.borders.active()
-                                || p.keep_next
-                                || p.keep_lines
-                                || p.page_break_before
-                                || p.runs
-                                    .iter()
-                                    .any(|r| r.math.is_some() || r.image.is_some()))) =>
-                {
-                    n += 1
-                }
-                Block::Table(t) => visit_table_paras(t, &mut |p| {
-                    if matches!(
-                        p.shade,
-                        Some(ParagraphShade::Solid(_) | ParagraphShade::Unsupported)
-                    ) {
-                        n += 1;
-                    }
-                }),
-                _ => {}
+/// Count only resolved properties. A valid override must suppress a malformed
+/// inherited pattern. Tables inside ordinary footnotes are not laid out yet.
+fn count_block_shading(blocks: &[Block], footnote: bool) -> usize {
+    fn count_table(t: &Table, footnote: bool) -> usize {
+        let mut count = 0;
+        for c in t.row_items.iter().flat_map(|r| &r.cells) {
+            count += usize::from(c.unsupported_shade || footnote && c.paint().is_some());
+            for block in c.content() {
+                count += match block {
+                    CellContent::Para(p) => usize::from(
+                        p.shade == Some(ParagraphShade::Unsupported)
+                            || footnote && p.shade.as_ref().is_some_and(ParagraphShade::is_paint),
+                    ),
+                    CellContent::Table(nested) => count_table(nested, footnote),
+                };
             }
         }
+        count
     }
-    let mut take_note = |p: &Paragraph| {
-        if matches!(
-            p.shade,
-            Some(ParagraphShade::Solid(_) | ParagraphShade::Unsupported)
-        ) {
-            n += 1;
+
+    blocks
+        .iter()
+        .map(|b| match b {
+            Block::Table(t) => count_table(t, footnote),
+            Block::Para(p) => usize::from(
+                p.shade == Some(ParagraphShade::Unsupported)
+                    || footnote
+                        && p.shade.as_ref().is_some_and(ParagraphShade::is_paint)
+                        && (!matches!(p.align, Align::Left | Align::Justify)
+                            || p.borders.active()
+                            || p.keep_next
+                            || p.keep_lines
+                            || p.page_break_before
+                            || p.runs.iter().any(|r| r.math.is_some() || r.image.is_some())),
+            ),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn count_unsupported_block_shading(doc: &Doc, usage: &layout::StoryUsage) -> usize {
+    let mut n = count_block_shading(&doc.blocks, false);
+    for s in &doc.shapes {
+        n += count_block_shading(&s.text, false);
+    }
+    for (h, used) in doc
+        .headers
+        .iter()
+        .zip(&usage.headers)
+        .chain(doc.footers.iter().zip(&usage.footers))
+    {
+        if !used {
+            continue;
         }
-    };
-    visit_block_paras(&doc.endnote_sep, &mut take_note);
-    visit_block_paras(&doc.endnote_cont_sep, &mut take_note);
+        n += count_block_shading(&h.blocks, false);
+        for s in &h.shapes {
+            n += count_block_shading(&s.text, false);
+        }
+    }
+    for blocks in doc.footnotes.values() {
+        n += count_block_shading(blocks, true);
+    }
+    n += count_block_shading(&doc.endnote_sep, false);
+    if usage.endnote_cont {
+        n += count_block_shading(&doc.endnote_cont_sep, false);
+    }
     for blocks in doc.endnotes.values() {
-        visit_block_paras(blocks, &mut take_note);
+        n += count_block_shading(blocks, false);
     }
     n
 }
@@ -1118,35 +1123,23 @@ fn has_background_area(r: &model::Run) -> bool {
         || r.page_ref.is_some()
         || r.text
             .chars()
-            .any(|c| matches!(c, '\t' | '\u{2}'..='\u{4}') || !is_layout_mark(c))
+            .any(|c| matches!(c, '\t' | '\u{2}'..='\u{6}') || !is_layout_mark(c))
 }
 
 fn unsupported_run_background(r: &model::Run) -> bool {
     if matches!(r.format.highlight, Some(model::Highlight::Rgb(_))) {
         return false;
     }
-    match r.format.shade {
-        Some(ParagraphShade::Unsupported) => true,
-        // Tab advances and inline objects don't always have a text glyph.
-        Some(ParagraphShade::Solid(_)) => {
-            r.text.contains('\t') || r.image.is_some() || r.math.is_some()
-        }
-        _ => false,
-    }
+    matches!(r.format.shade, Some(ParagraphShade::Unsupported))
 }
 
 fn count_unsupported_text_backgrounds(doc: &Doc, usage: &layout::StoryUsage) -> usize {
     use model::Highlight;
     let mut count = 0;
     let mut take = |p: &Paragraph| {
-        let has_tab = p.runs.iter().any(|r| r.text.contains('\t'));
         for r in &p.runs {
-            match r.format.highlight {
-                Some(Highlight::Unsupported) => count += 1,
-                Some(Highlight::Rgb(_)) if has_tab || r.math.is_some() || r.image.is_some() => {
-                    count += 1
-                }
-                _ => {}
+            if matches!(r.format.highlight, Some(Highlight::Unsupported)) {
+                count += 1;
             }
             if unsupported_run_background(r) && has_background_area(r) {
                 count += 1;
@@ -1178,6 +1171,17 @@ fn count_unsupported_text_backgrounds(doc: &Doc, usage: &layout::StoryUsage) -> 
     }
     for blocks in doc.footnotes.values() {
         visit_block_paras(blocks, &mut take);
+    }
+    for (s, state) in doc
+        .footnote_separators
+        .iter()
+        .zip(usage.footnote_separators)
+    {
+        if state.used {
+            for blocks in s.stories() {
+                visit_block_paras(blocks, &mut take);
+            }
+        }
     }
     visit_block_paras(&doc.endnote_sep, &mut take);
     if usage.endnote_cont {
@@ -1244,6 +1248,17 @@ fn suppress_hidden_print_runs(doc: &mut model::Doc) -> (usize, bool) {
     for xs in doc.footnotes.values_mut().chain(doc.endnotes.values_mut()) {
         blocks(xs, &mut p, &mut h);
     }
+    for s in &mut doc.footnote_separators {
+        // Defer diagnostics to final pagination. A continuation may never be used.
+        let mut partial = 0;
+        let mut hidden = false;
+        blocks(&mut s.blocks, &mut partial, &mut hidden);
+        s.partial |= hidden && !s.shapes.is_empty();
+        for shape in &mut s.shapes {
+            blocks(&mut shape.text, &mut partial, &mut hidden);
+        }
+        s.partial |= partial > 0;
+    }
     blocks(&mut doc.endnote_sep, &mut p, &mut h);
     blocks(&mut doc.endnote_cont_sep, &mut p, &mut h);
     // Shapes and forced breaks may already be detached from their source run.
@@ -1273,6 +1288,7 @@ fn collect_chars(
     doc: &Doc,
     out: &mut BTreeSet<char>,
     symbols: &mut BTreeSet<(String, char, char)>,
+    separators: [bool; 2],
 ) -> bool {
     let mut complex = false;
     for h in doc.headers.iter().chain(doc.footers.iter()) {
@@ -1316,6 +1332,13 @@ fn collect_chars(
     for blocks in doc.footnotes.values() {
         visit_block_paras(blocks, &mut take);
     }
+    for (s, include) in doc.footnote_separators.iter().zip(separators) {
+        if include {
+            for blocks in s.stories() {
+                visit_block_paras(blocks, &mut take);
+            }
+        }
+    }
     visit_block_paras(&doc.endnote_sep, &mut take);
     visit_block_paras(&doc.endnote_cont_sep, &mut take);
     for blocks in doc.endnotes.values() {
@@ -1338,13 +1361,36 @@ pub fn convert(
     default_pt: f32,
     single_font: bool,
 ) -> Result<ConvStats, String> {
+    convert_with_tab_stop(
+        input,
+        output,
+        font_path,
+        default_pt,
+        single_font,
+        DEFAULT_TAB_PT,
+    )
+}
+
+/// Override the fallback interval for documents with no defined default tab stop.
+/// For example, use 21 points to match a Word installation configured for 420 twips.
+/// The same interval applies to the body, tables, notes and header/footer stories.
+pub fn convert_with_tab_stop(
+    input: &Path,
+    output: &Path,
+    font_path: &Path,
+    default_pt: f32,
+    single_font: bool,
+    fallback_tab_pt: f32,
+) -> Result<ConvStats, String> {
+    if !fallback_tab_pt.is_finite() || !(0.05..=1584.0).contains(&fallback_tab_pt) {
+        return Err("default tab interval must be between 0.05 and 1584 points".into());
+    }
     let mut st = ConvStats::default();
 
     let t0 = std::time::Instant::now();
-    let parsed = parse_file(input)?;
-    st.unsupported_objects = parsed.unsupported_objects
-        + count_unsupported_paragraph_shade(&parsed.doc)
-        + count_unsupported_paragraph_borders(&parsed.doc);
+    let parsed = parse_with_tab_stop(input, fallback_tab_pt)?;
+    st.unsupported_objects =
+        parsed.unsupported_objects + count_unsupported_paragraph_borders(&parsed.doc);
     st.revision_parts = parsed.revision_parts;
     st.dynamic_control_parts = parsed.dynamic_control_parts;
     st.parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1352,7 +1398,7 @@ pub fn convert(
     let mut names = BTreeSet::new();
     let mut chars = BTreeSet::new();
     let mut symbols = BTreeSet::new();
-    st.unsupported_complex_text = collect_chars(&parsed.doc, &mut chars, &mut symbols);
+    st.unsupported_complex_text = collect_chars(&parsed.doc, &mut chars, &mut symbols, [true; 2]);
     let charts: HashMap<usize, chart::Chart> = parsed
         .media
         .iter()
@@ -1402,21 +1448,27 @@ pub fn convert(
     }
     // Count unmapped legacy codes separately: another unrelated symbol font
     // having the same private code does not constitute coverage.
-    let mut missing_legacy = 0;
-    for (name, semantic, code) in symbols {
-        let native = map
-            .get(&name)
-            .and_then(|&slot| set.face(slot))
-            .and_then(|face| font::symbol_cmap_gid(&face, code))
-            .is_some();
-        if !native {
-            if semantic == code {
-                missing_legacy += 1;
-            } else {
-                chars.insert(semantic);
+    let resolve_symbols = |set: &font::FontSet,
+                           symbols: BTreeSet<(String, char, char)>,
+                           chars: &mut BTreeSet<char>| {
+        let mut missing = 0;
+        for (name, semantic, code) in symbols {
+            let native = map
+                .get(&name)
+                .and_then(|&slot| set.face(slot))
+                .and_then(|face| font::symbol_cmap_gid(&face, code))
+                .is_some();
+            if !native {
+                if semantic == code {
+                    missing += 1;
+                } else {
+                    chars.insert(semantic);
+                }
             }
         }
-    }
+        missing
+    };
+    let mut missing_legacy = resolve_symbols(&set, symbols, &mut chars);
     let tc = std::time::Instant::now();
     if !single_font {
         set.cover(&mut chars);
@@ -1428,12 +1480,8 @@ pub fn convert(
     }
     if !chars.is_empty() {
         let faces = set.faces();
-        st.uncovered_codepoints = chars
-            .iter()
-            .filter(|&&ch| !faces.iter().flatten().any(|f| f.glyph_index(ch).is_some()))
-            .count();
+        chars.retain(|&ch| !faces.iter().flatten().any(|f| f.glyph_index(ch).is_some()));
     }
-    st.uncovered_codepoints += missing_legacy;
     st.fonts = set.len();
     st.font_load_ms = tf.elapsed().as_secs_f64() * 1000.0;
 
@@ -1609,7 +1657,45 @@ pub fn convert(
         }
     };
     st.layout_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    // All candidate stories need fonts before the first layout. Recheck a
+    // potential coverage diagnostic only if one of those stories was unused.
+    let printed = usage.footnote_separators.map(|s| s.used);
+    if (st.unsupported_complex_text || !chars.is_empty() || missing_legacy > 0)
+        && parsed
+            .doc
+            .footnote_separators
+            .iter()
+            .zip(printed)
+            .any(|(s, used)| !used && !s.blocks.is_empty())
+    {
+        let mut visible = BTreeSet::new();
+        let mut symbols = BTreeSet::new();
+        st.unsupported_complex_text =
+            collect_chars(&parsed.doc, &mut visible, &mut symbols, printed);
+        missing_legacy = resolve_symbols(&set, symbols, &mut visible);
+        if !chars.is_empty() {
+            for chart in charts.values() {
+                chart.collect(&mut BTreeSet::new(), &mut visible);
+            }
+            chars.retain(|ch| visible.contains(ch));
+        }
+    }
+    st.uncovered_codepoints = chars.len() + missing_legacy;
     st.unsupported_objects += count_unsupported_text_backgrounds(&parsed.doc, &usage);
+    st.unsupported_objects += count_unsupported_block_shading(&parsed.doc, &usage);
+    for (s, state) in parsed
+        .doc
+        .footnote_separators
+        .iter()
+        .zip(usage.footnote_separators)
+    {
+        if state.used {
+            st.unsupported_objects += usize::from(s.partial || state.partial);
+            for blocks in s.stories() {
+                st.unsupported_objects += count_block_shading(blocks, false);
+            }
+        }
+    }
     st.pages = lstat.pages;
     st.lines = lstat.lines;
     st.glyphs = lstat.glyphs;
@@ -1622,7 +1708,12 @@ pub fn convert(
         .pages
         .iter()
         .flat_map(|p| p.all_lines())
-        .filter(|l| l.box_offsets.is_none() && l.glyphs.iter().any(|g| g.highlight.is_some()))
+        .filter(|l| {
+            l.box_offsets.is_none()
+                && l.glyphs
+                    .iter()
+                    .any(|g| g.highlight.is_some() || g.pattern.is_some())
+        })
         .count();
     st.unsupported_objects += layout
         .pages
@@ -1661,7 +1752,7 @@ pub fn convert(
     let mut used: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); set.len()];
     for page in &layout.pages {
         for line in page.all_lines() {
-            for g in &line.glyphs {
+            for g in layout::without_tabs(&line.glyphs) {
                 if g.dec & (layout::MATH_RULE | layout::MATH_EXTENT) != 0 {
                     continue;
                 }
@@ -1888,7 +1979,7 @@ mod tests {
         }
         let mut chars = BTreeSet::new();
         assert!(
-            collect_chars(&doc, &mut chars, &mut BTreeSet::new()),
+            collect_chars(&doc, &mut chars, &mut BTreeSet::new(), [true; 2]),
             "RTL text in an endnote must also be diagnosed"
         );
         for c in ['尾', '注', 'א', 'ב', 'Z', 's', 'm'] {

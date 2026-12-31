@@ -107,6 +107,7 @@ ream --version
 |---|---|
 | `--font <path>` | Fichier de police de base (`.ttf`, `.ttc`, `.otf`). Priorité : `--font` > variable d'environnement `REAM_FONT` > liste des candidats de la plateforme. |
 | `--size <pt>` | Corps utilisé lorsque le document n'en précise aucun ; par défaut `10.5` pt. |
+| `--default-tab <pt>` | Intervalle de tabulation de secours si le document ne le définit pas (36 pt par défaut ; `21` pour les installations Word à 420 twips). Le réglage du document est prioritaire. |
 | `--single` | Utilise une seule police pour tous les caractères, pour comparer glyphe par glyphe avec Word. |
 | `--strict` | Renvoie un code non nul en cas d'omission connue ou de mise en page de texte non prise en charge ; conserve le PDF partiel pour inspection. |
 | `--out-dir <dir>` | Répertoire de sortie pour la conversion par lots. Obligatoire avec plusieurs fichiers en entrée ou un dossier ; les dossiers sont étendus à leurs `.docx` directs (non récursif, triés par chemin). Les noms identiques deviennent `name-2.pdf`, `name-3.pdf`. |

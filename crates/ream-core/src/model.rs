@@ -64,6 +64,8 @@ pub struct Format {
     pub caps: Option<bool>,
     /// 0xRRGGBB
     pub color: Option<u32>,
+    /// Explicit w:color="auto" clears inherited color, including on dark fills.
+    pub auto_color: bool,
     pub highlight: Option<Highlight>,
     /// Run shading, underneath any active text highlight.
     pub shade: Option<ParagraphShade>,
@@ -77,12 +79,54 @@ pub struct Format {
     pub legacy_symbol: Option<(char, char)>,
 }
 
+fn automatic_ink(rgb: u32) -> u32 {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    if 30 * u32::from(r) + 59 * u32::from(g) + 11 * u32::from(b) < 6000 {
+        0xffffff
+    } else {
+        0
+    }
+}
+
 impl Format {
+    pub(crate) fn resolve_background_ink(&mut self, backdrop: u32) {
+        if (self.color.is_none() || self.auto_color)
+            && !matches!(
+                self.shade,
+                Some(ParagraphShade::Solid(_) | ParagraphShade::Pattern(_))
+            )
+            && automatic_ink(backdrop) != 0
+        {
+            self.color = Some(0xffffff);
+        }
+    }
+
+    /// Word selects automatic ink from the underlying shade, before highlight.
+    /// A hatch uses black ink. A transparent run retains the cell's ink.
+    pub(crate) fn text_ink(&self) -> Option<u32> {
+        if self.color.is_some() && !self.auto_color {
+            return self.color;
+        }
+        match self.shade {
+            Some(ParagraphShade::Solid(rgb)) => Some(automatic_ink(rgb)),
+            Some(ParagraphShade::Pattern(_)) => Some(0),
+            _ => self.color,
+        }
+    }
+
     /// The highlight takes precedence even when it is inherited. An explicit
     /// "none" highlight exposes the run shading again.
     pub(crate) fn text_background(&self) -> Option<u32> {
         match (self.highlight, self.shade) {
             (Some(Highlight::Rgb(rgb)), _) | (_, Some(ParagraphShade::Solid(rgb))) => Some(rgb),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn text_pattern(&self) -> Option<ShadingPattern> {
+        match (self.highlight, self.shade) {
+            (Some(Highlight::Rgb(_)), _) => None,
+            (_, Some(ParagraphShade::Pattern(pattern))) => Some(pattern),
             _ => None,
         }
     }
@@ -109,7 +153,10 @@ impl Format {
         ov!(strike);
         ov!(hidden);
         ov!(caps);
-        ov!(color);
+        if other.color.is_some() {
+            self.color = other.color;
+            self.auto_color = other.auto_color;
+        }
         ov!(highlight);
         ov!(shade);
         ov!(vert);
@@ -165,8 +212,53 @@ pub enum LineRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParagraphShade {
     Solid(u32),
+    Pattern(ShadingPattern),
     Clear,
     Unsupported,
+}
+
+impl ParagraphShade {
+    pub(crate) fn is_paint(&self) -> bool {
+        matches!(self, Self::Solid(_) | Self::Pattern(_))
+    }
+
+    pub(crate) fn rgb(self) -> Option<u32> {
+        match self {
+            Self::Solid(rgb) => Some(rgb),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pattern(self) -> Option<ShadingPattern> {
+        match self {
+            Self::Pattern(pattern) => Some(pattern),
+            _ => None,
+        }
+    }
+}
+
+/// Two-color shading. RGB triples keep the paint compact on every glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ShadingPattern {
+    pub hatch: Hatch,
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Hatch {
+    HorzStripe,
+    VertStripe,
+    ReverseDiagStripe,
+    DiagStripe,
+    HorzCross,
+    DiagCross,
+    ThinHorzStripe,
+    ThinVertStripe,
+    ThinReverseDiagStripe,
+    ThinDiagStripe,
+    ThinHorzCross,
+    ThinDiagCross,
 }
 
 /// Paragraph border: stroke width and the distance from paragraph content to ink.
@@ -522,6 +614,10 @@ pub struct Cell {
     pub nested_tables: Vec<NestedTable>,
     /// `shd` fill, 0xRRGGBB.
     pub shade: Option<u32>,
+    /// Two-color hatch instead of a solid RGB cell fill.
+    pub pattern: Option<ShadingPattern>,
+    /// An invalid effective shading declaration is diagnosed only for used stories.
+    pub unsupported_shade: bool,
     /// An explicit fill or clear/auto overrides a style fill. Word ignores nil.
     pub shade_explicit: bool,
     /// `tcMar` overriding table-level padding, in pt.
@@ -565,6 +661,18 @@ pub enum CellContent<'a> {
 }
 
 impl Cell {
+    pub(crate) fn set_shade(&mut self, shade: ParagraphShade) {
+        self.shade = shade.rgb();
+        self.pattern = shade.pattern();
+        self.unsupported_shade = shade == ParagraphShade::Unsupported;
+    }
+
+    pub(crate) fn paint(&self) -> Option<ParagraphShade> {
+        self.pattern
+            .map(ParagraphShade::Pattern)
+            .or_else(|| self.shade.map(ParagraphShade::Solid))
+    }
+
     pub fn push_table(&mut self, table: Table) {
         self.nested_tables.push(NestedTable {
             before_paragraph: self.paras.len(),
@@ -1133,6 +1241,27 @@ pub struct NativeInline {
     pub effect: [f32; 4],
 }
 
+// Like the page field controls, these are internal placeholders excluded from XML 1.0.
+pub(crate) const FOOTNOTE_RULE: char = '\u{5}';
+pub(crate) const CONTINUATION_RULE: char = '\u{6}';
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FootnoteSeparator {
+    /// Empty for a standard rule handled by the calibrated layout path.
+    pub blocks: Vec<Block>,
+    pub shapes: Vec<HeaderShape>,
+    /// Resolve page fields after pagination, including those inside table cells.
+    pub dynamic: bool,
+    /// Count unsupported content once, and only when this story is printed.
+    pub partial: bool,
+}
+
+impl FootnoteSeparator {
+    pub fn stories(&self) -> impl Iterator<Item = &Vec<Block>> {
+        std::iter::once(&self.blocks).chain(self.shapes.iter().map(|s| &s.text))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Doc {
     pub(crate) native_math: usize,
@@ -1162,6 +1291,8 @@ pub struct Doc {
     pub compat_mode: u32,
     /// Footnote blocks by printed number, starting at 1; taken from `word/footnotes.xml`.
     pub footnotes: HashMap<u32, Vec<Block>>,
+    /// Ordinary and continuation separators, indexed by whether a note carried over.
+    pub(crate) footnote_separators: [FootnoteSeparator; 2],
     /// Footnote configuration not covered by equal-width newspaper-column flow.
     pub footnote_layout_unmodelled: bool,
     /// Footnote ids in order of first reference; index plus one is the printed number.

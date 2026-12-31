@@ -20,6 +20,7 @@ options:
   --font <path>    Font file, ttf, ttc or otf. When omitted, platform candidates are
                    tried and REAM_FONT is honoured
   --size <pt>      Size used when the document declares none; defaults to 10.5
+  --default-tab <pt>  Fallback interval for missing tab settings (36 pt; use 21 for Word with 420 twips)
   --single         Use one font for every character, for glyph-level comparison with Word
   --strict         Return nonzero for known omissions or unsupported text layout; retain partial PDF
   --out-dir <dir>  Output directory for batch conversion; required for multiple inputs or folders
@@ -184,6 +185,7 @@ struct ConvertArgs {
     positional: Vec<String>,
     font: Option<String>,
     size: f32,
+    default_tab: f32,
     single: bool,
     strict: bool,
     out_dir: Option<String>,
@@ -201,6 +203,7 @@ fn parse_convert_args(args: &[String]) -> Result<ConvertArgs, String> {
     let mut positional = Vec::new();
     let mut font = None;
     let mut size = DEFAULT_PT;
+    let mut default_tab = ream_core::DEFAULT_TAB_PT;
     let mut single = false;
     let mut strict = false;
     let mut out_dir = None;
@@ -215,6 +218,13 @@ fn parse_convert_args(args: &[String]) -> Result<ConvertArgs, String> {
                     Ok(v) if v.is_finite() && v > 0.0 => size = v,
                     _ => return Err("--size must be a positive number".to_string()),
                 }
+            }
+            "--default-tab" => {
+                default_tab = flag_value(args, &mut i, "--default-tab")?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| (0.05..=1584.0).contains(n))
+                    .ok_or("--default-tab must be between 0.05 and 1584 points")?;
             }
             "--single" => single = true,
             "--strict" => strict = true,
@@ -237,6 +247,7 @@ fn parse_convert_args(args: &[String]) -> Result<ConvertArgs, String> {
         positional,
         font,
         size,
+        default_tab,
         single,
         strict,
         out_dir,
@@ -313,6 +324,7 @@ fn run_batch(
     items: &[(PathBuf, PathBuf)],
     font: &Path,
     size: f32,
+    default_tab: f32,
     single: bool,
     workers: usize,
 ) -> Vec<BatchResult> {
@@ -329,7 +341,14 @@ fn run_batch(
                     break;
                 }
                 let t0 = std::time::Instant::now();
-                let res = ream_core::convert(&items[i].0, &items[i].1, font, size, single);
+                let res = ream_core::convert_with_tab_stop(
+                    &items[i].0,
+                    &items[i].1,
+                    font,
+                    size,
+                    single,
+                    default_tab,
+                );
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((ms, res));
             });
@@ -375,12 +394,13 @@ fn convert_cmd(args: &[String]) -> u8 {
 
     if single_mode {
         let t0 = std::time::Instant::now();
-        match ream_core::convert(
+        match ream_core::convert_with_tab_stop(
             Path::new(&opts.positional[0]),
             Path::new(&opts.positional[1]),
             &font,
             opts.size,
             opts.single,
+            opts.default_tab,
         ) {
             Ok(st) => {
                 println!(
@@ -445,7 +465,14 @@ fn convert_cmd(args: &[String]) -> u8 {
     let items: Vec<(PathBuf, PathBuf)> = inputs.into_iter().zip(outputs).collect();
     let workers = opts.jobs.unwrap_or_else(|| default_workers(items.len()));
     let t0 = std::time::Instant::now();
-    let results = run_batch(&items, &font, opts.size, opts.single, workers);
+    let results = run_batch(
+        &items,
+        &font,
+        opts.size,
+        opts.default_tab,
+        opts.single,
+        workers,
+    );
     let mut ok = 0usize;
     let mut partial = 0usize;
     let mut fail = 0usize;
@@ -613,6 +640,16 @@ mod tests {
         assert!(parse_convert_args(&["a.docx".into(), "--jobs".into()]).is_err());
         assert!(parse_convert_args(&["--size".into(), "0".into()]).is_err());
         assert!(parse_convert_args(&["--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn tab_fallback_is_validated_in_points() {
+        assert_eq!(parse_convert_args(&[]).unwrap().default_tab, 36.0);
+        let parse = |v: &str| parse_convert_args(&["--default-tab".to_owned(), v.to_owned()]);
+        assert_eq!(parse("21").unwrap().default_tab, 21.0);
+        for v in ["-1", "0", "NaN", "inf", "20000", "words"] {
+            assert!(parse(v).is_err(), "{v}");
+        }
     }
 
     #[test]

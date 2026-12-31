@@ -4,15 +4,16 @@ use std::collections::{HashMap, HashSet};
 use quick_xml::events::{BytesStart, Event};
 
 use crate::model::{
-    Align, AnchorAlign, AnchorFrom, Block, Cell, Doc, EndnoteSecPr, Format, HeaderShape,
-    HeaderShapeKind, Image, Leader, LineEnd, LineEndKind, LineRule, PageNumFmt, PageSetup,
-    Paragraph, ParagraphBorders, ParagraphShade, Row, Run, SectBreak, Section, SectionColumns,
-    ShapeColor, SquareWrap, TabAlign, TabStop, Table, TextWatermark, VAlign, WrapSide,
+    Align, AnchorAlign, AnchorFrom, Block, Cell, Doc, EndnoteSecPr, FootnoteSeparator, Format,
+    HeaderShape, HeaderShapeKind, Image, Leader, LineEnd, LineEndKind, LineRule, PageNumFmt,
+    PageSetup, Paragraph, ParagraphBorders, ParagraphShade, Row, Run, SectBreak, Section,
+    SectionColumns, ShapeColor, SquareWrap, TabAlign, TabStop, Table, TextWatermark, VAlign,
+    WrapSide, CONTINUATION_RULE, FOOTNOTE_RULE,
 };
 use crate::numbering::{format_num, NumState, Numbering};
 use crate::styles::{
-    apply_rpr, paragraph_border, parse_cell_shade, parse_paragraph_shade, parse_run_shade,
-    table_border_stroke, table_cell_spacing, StyleKind, StyleTable, TableProps,
+    apply_rpr, paragraph_border, parse_cell_shade, parse_shade, table_border_stroke,
+    table_cell_spacing, StyleKind, StyleTable, TableProps,
 };
 use crate::theme::Theme;
 use crate::xml::{attr, attr_bool, next_text, parse_color, reader, unescape};
@@ -20,6 +21,7 @@ use crate::xml::{attr, attr_bool, next_text, parse_color, reader, unescape};
 struct ParaBuild {
     borders: ParagraphBorders,
     shade: Option<ParagraphShade>,
+    direct_shade: Option<ParagraphShade>,
     style_id: Option<String>,
     align: Align,
     before: f32,
@@ -134,13 +136,18 @@ fn apply_table_cond(table: &mut Table, style_id: Option<&str>, look: TblLook, st
     let conds = styles.resolve_conds(sid);
     let mut tbl_rpr = styles.resolve_over(sid, &Format::default());
     let base = styles.resolve_cell_style(sid);
+    let table_paragraph_shade = styles.style_only_para(sid).shade;
     let (h_size, v_size) = styles.resolve_table(Some(sid)).bands();
     // A shading-only declaration needs no table geometry changes or full format replay.
     let tbl_shade = tbl_rpr.shade.take();
     if conds.is_empty() && tbl_rpr == Format::default() && base.is_empty() {
-        if tbl_shade.is_some() {
+        if tbl_shade.is_some() || table_paragraph_shade.is_some() {
             let cells = table.row_items.iter_mut().flat_map(|r| &mut r.cells);
             for p in cells.flat_map(|c| &mut c.paras) {
+                p.shade = p.shade.or(table_paragraph_shade);
+                if tbl_shade.is_none() {
+                    continue;
+                }
                 for r in &mut p.runs {
                     if r.run_rpr.shade.or(p.para_rpr.shade).is_none() {
                         r.format.shade = tbl_shade;
@@ -270,15 +277,17 @@ fn apply_table_cond(table: &mut Table, style_id: Option<&str>, look: TblLook, st
             }
             let mut cc_fmt = Format::default();
             let mut cs = base.shade;
+            let mut paragraph_shade = table_paragraph_shade;
             let mut borders = [None; 4];
             let mut legacy_top = None;
             for k in keys {
                 if let Some(p) = conds.get(k.key) {
                     cc_fmt.overlay(&p.fmt);
+                    paragraph_shade = p.paragraph_shade.or(paragraph_shade);
                     if p.cell.shade.is_some() {
                         cs = p.cell.shade;
                     } else if p.shade.is_some() {
-                        cs = Some(p.shade);
+                        cs = p.shade.map(ParagraphShade::Solid);
                     }
                     // Word propagates margins and vertical alignment across the row,
                     // in cell order, but keeps borders and shading region-local.
@@ -299,8 +308,10 @@ fn apply_table_cond(table: &mut Table, style_id: Option<&str>, look: TblLook, st
                     }
                 }
             }
-            if !cell.shade_explicit && cell.shade.is_none() {
-                cell.shade = cs.flatten();
+            if !cell.shade_explicit {
+                if let Some(shade) = cs {
+                    cell.set_shade(shade);
+                }
             }
             if cell.borders[0].is_none() && borders[0] != legacy_top {
                 // Word compatibility 14 does not synthesize a lower top
@@ -316,6 +327,7 @@ fn apply_table_cond(table: &mut Table, style_id: Option<&str>, look: TblLook, st
                 }
             }
             for p in &mut cell.paras {
+                p.shade = p.shade.or(paragraph_shade);
                 let mut layer = tbl_rpr.clone();
                 layer.overlay(&cc_fmt);
                 layer.overlay(&p.para_rpr);
@@ -555,6 +567,7 @@ struct State {
     field_overflow: usize,
     unmodelled_inline_items: usize,
     update_page_fields: bool,
+    in_separator: bool,
     main_body_fields: bool,
     unknown_page_fmt: bool,
     next_body_field: u32,
@@ -620,6 +633,7 @@ impl State {
             field_overflow: 0,
             unmodelled_inline_items: 0,
             update_page_fields: false,
+            in_separator: false,
             main_body_fields: false,
             unknown_page_fmt: false,
             next_body_field: 1,
@@ -683,7 +697,17 @@ impl State {
                 let pd = styles.base_para();
                 let fmt = styles.base_format();
                 self.para = Some(ParaBuild {
-                    shade: pd.shade,
+                    // Delay docDefaults in table cells until the lower-priority
+                    // table style has been resolved at the end of the table.
+                    shade: if !self.tbls.is_empty() && styles.para_defaults.shade.is_some() {
+                        styles
+                            .default_para
+                            .as_deref()
+                            .and_then(|id| styles.style_only_para(id).shade)
+                    } else {
+                        pd.shade
+                    },
+                    direct_shade: None,
                     borders: pd.borders,
                     style_id: None,
                     align: pd.align.unwrap_or(Align::Left),
@@ -729,7 +753,11 @@ impl State {
                         let pf = styles.resolve_para(&v);
                         let s_only = styles.style_only_para(&v);
                         if let Some(pb) = self.para.as_mut() {
-                            pb.shade = pf.shade;
+                            pb.shade = pb.direct_shade.or(if pb.in_table {
+                                s_only.shade
+                            } else {
+                                pf.shade
+                            });
                             pb.borders = pf.borders;
                             pb.fmt = styles.resolve(&v);
                             pb.run_base_fmt = pb.fmt.clone();
@@ -982,6 +1010,7 @@ impl State {
                         // Table formatting replays that layer once the grid is known.
                         if styles.suppress_hyperlink_rstyle(psid, &v) {
                             style.color = None;
+                            style.auto_color = false;
                             style.underline = None;
                         }
                         // Word ignores character-style highlighting, but retains the paragraph's
@@ -1415,14 +1444,15 @@ impl State {
             b"shd" => {
                 if self.in_ppr && !self.rpr_para {
                     if let Some(pb) = self.para.as_mut() {
-                        if let Some(shade) = parse_paragraph_shade(e) {
+                        if let Some(shade) = parse_shade(e, &self.theme) {
+                            pb.direct_shade = Some(shade);
                             pb.shade = Some(shade);
                         }
                     }
                 } else if self.in_ppr {
                     // Paragraph mark formatting: there is no text to shade.
                 } else if let Some(rb) = self.run.as_mut() {
-                    if let Some(shade) = parse_run_shade(e, &self.theme) {
+                    if let Some(shade) = parse_shade(e, &self.theme) {
                         rb.direct_shade = Some(shade);
                         rb.fmt.shade = Some(shade);
                         rb.run_rpr.shade = Some(shade);
@@ -1431,10 +1461,10 @@ impl State {
                     // A run property in an SDT's metadata is not a cell property.
                     if let (Some(c), Some(fill)) = (
                         self.tbls.last_mut().and_then(|t| t.cell.as_mut()),
-                        parse_cell_shade(e),
+                        parse_cell_shade(e, &self.theme),
                     ) {
                         c.shade_explicit = true;
-                        c.shade = fill;
+                        c.set_shade(fill);
                     }
                 }
             }
@@ -1572,6 +1602,17 @@ impl State {
                     .as_deref()
                     .map(PageNumFmt::from_ooxml)
                     .unwrap_or(PageNumFmt::Decimal);
+            }
+            b"separator" | b"continuationSeparator" if self.in_separator => {
+                if let Some(run) = self.run.as_mut() {
+                    run.text.push(if name == b"separator" {
+                        FOOTNOTE_RULE
+                    } else {
+                        CONTINUATION_RULE
+                    });
+                } else {
+                    self.unmodelled_inline_items += 1;
+                }
             }
             b"instrText" => self.in_instr = true,
             b"fldChar" => match attr(e, b"fldCharType").as_deref() {
@@ -1727,6 +1768,12 @@ impl State {
     fn prepare_field(&mut self, f: &mut FieldFrame) {
         f.result = true;
         f.kind = fld_kind_of(&f.instr);
+        if self.in_separator && !matches!(f.kind, 1 | 2 | 4) {
+            // Preserve the cached text of unsupported instructions in this story.
+            f.kind = 0;
+            self.unmodelled_inline_items += 1;
+            return;
+        }
         if f.instr.trim().is_empty() {
             self.unmodelled_inline_items += 1;
         }
@@ -1902,6 +1949,21 @@ impl State {
                         rb.text.push_str(s);
                         return;
                     }
+                    if self.in_separator
+                        && !f
+                            .instr
+                            .split_whitespace()
+                            .any(|w| w.eq_ignore_ascii_case("MERGEFORMAT"))
+                    {
+                        // Regenerated fields inherit the story's formatting. The
+                        // cached result's direct shading is discarded by Word.
+                        if let Some(pb) = &self.para {
+                            rb.fmt.shade = pb.run_base_fmt.shade;
+                            rb.fmt.highlight = pb.run_base_fmt.highlight;
+                            rb.run_rpr.shade = None;
+                            rb.run_rpr.highlight = None;
+                        }
+                    }
                     rb.text.push(ph);
                     rb.page_ref_fmt = f.fmt;
                     if f.kind == 3 {
@@ -1947,29 +2009,26 @@ impl State {
                     self.dropped += 1;
                     return;
                 }
-                // Preserve text preceding a native shape in the same w:r.
-                // Keep the run open for any text following the shape.
-                if i.rid.starts_with(body_shapes::MARKER) {
-                    if let (Some(rb), Some(pb)) = (self.run.as_mut(), self.para.as_mut()) {
-                        if !rb.text.is_empty() {
-                            let mut text = std::mem::take(&mut rb.text);
-                            if rb.fmt.caps.unwrap_or(false) {
-                                text = text.to_uppercase();
-                            }
-                            pb.runs.push(Run {
-                                body_page_field: None,
-                                position_tab: None,
-                                math: None,
-                                text,
-                                format: rb.fmt.clone(),
-                                run_rpr: rb.run_rpr.clone(),
-                                image: None,
-                                link: rb.link.clone(),
-                                page_ref: rb.page_ref.take(),
-                                page_ref_fmt: rb.page_ref_fmt.take(),
-                                note: rb.note.take(),
-                            });
+                // Split mixed w:r content in source order. Keep the run open after the image.
+                if let (Some(rb), Some(pb)) = (self.run.as_mut(), self.para.as_mut()) {
+                    if !rb.text.is_empty() {
+                        let mut text = std::mem::take(&mut rb.text);
+                        if rb.fmt.caps.unwrap_or(false) {
+                            text = text.to_uppercase();
                         }
+                        pb.runs.push(Run {
+                            body_page_field: None,
+                            position_tab: None,
+                            math: None,
+                            text,
+                            format: rb.fmt.clone(),
+                            run_rpr: rb.run_rpr.clone(),
+                            image: None,
+                            link: rb.link.clone(),
+                            page_ref: rb.page_ref.take(),
+                            page_ref_fmt: rb.page_ref_fmt.take(),
+                            note: rb.note.take(),
+                        });
                     }
                 }
                 let fmt = self.run.as_ref().map(|r| r.fmt.clone()).unwrap_or_default();
@@ -1981,7 +2040,11 @@ impl State {
                         math: None,
                         text: String::new(),
                         format: fmt,
-                        run_rpr: Format::default(),
+                        run_rpr: self
+                            .run
+                            .as_ref()
+                            .map(|r| r.run_rpr.clone())
+                            .unwrap_or_default(),
                         link: None,
                         page_ref: None,
                         page_ref_fmt: None,
@@ -2169,6 +2232,13 @@ impl State {
                         }
                     }
                     let in_cell = self.tbls.last().and_then(|t| t.cell.as_ref()).is_some();
+                    if !in_cell {
+                        if let Some(ParagraphShade::Solid(rgb)) = p.shade {
+                            for run in &mut p.runs {
+                                run.format.resolve_background_ink(rgb);
+                            }
+                        }
+                    }
                     if in_cell {
                         // Inside table cells treat a forced page break as a line break within the cell.
                         for r in &mut p.runs {
@@ -2328,6 +2398,21 @@ impl State {
                             c.pad_r = c.pad_r.or(r.exception_margins[3]);
                             c.pad_top = c.pad_top.or(r.exception_margins[0]);
                             c.pad_bottom = c.pad_bottom.or(r.exception_margins[2]);
+                            // The enclosing paint is known only after table styles
+                            // and direct cell properties have been resolved.
+                            for p in &mut c.paras {
+                                p.shade = p.shade.or(styles.para_defaults.shade);
+                                let backdrop = match p.shade {
+                                    Some(ParagraphShade::Solid(rgb)) => Some(rgb),
+                                    Some(ParagraphShade::Pattern(_)) => None,
+                                    _ => c.shade,
+                                };
+                                if let Some(rgb) = backdrop {
+                                    for run in &mut p.runs {
+                                        run.format.resolve_background_ink(rgb);
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Some(parent) = self.tbls.last_mut().and_then(|x| x.cell.as_mut()) {
@@ -3814,6 +3899,7 @@ enum StoryParseKind {
     Fragment,
     MainBody,
     HeaderFooter,
+    FootnoteSeparator,
 }
 
 fn parse_document_inner(
@@ -3825,7 +3911,8 @@ fn parse_document_inner(
     numbering: Option<Numbering>,
     story: StoryParseKind,
 ) -> Doc {
-    let hf = matches!(story, StoryParseKind::HeaderFooter);
+    let separator = matches!(story, StoryParseKind::FootnoteSeparator);
+    let hf = separator || matches!(story, StoryParseKind::HeaderFooter);
     let main_body_fields = matches!(story, StoryParseKind::MainBody);
     // The section-id rows are sized against the parsed sections below. Without
     // any endnote reference, the scan can only produce empty rows and no marks.
@@ -3837,6 +3924,7 @@ fn parse_document_inner(
     };
     let mut st = State::new(theme, media, links);
     st.update_page_fields = hf;
+    st.in_separator = separator;
     st.main_body_fields = main_body_fields;
     if xml.contains("bookmarkStart") {
         let mut scan = reader(xml);
@@ -3902,7 +3990,7 @@ fn parse_document_inner(
                     opaque += 1;
                 }
                 if body_open && matches!(name, b"oMath" | b"oMathPara") {
-                    let (math, partial, align) = crate::math::read(&mut r, &e);
+                    let (math, partial, align) = crate::math::read(&mut r, &e, &st.theme);
                     if let Some(pb) = st.para.as_mut() {
                         let mut text = String::new();
                         math.chars(&mut text);
@@ -4080,6 +4168,7 @@ fn parse_document_inner(
         default_tab: 36.0,
         compat_mode: 14,
         footnotes: HashMap::new(),
+        footnote_separators: Default::default(),
         footnote_layout_unmodelled: st.footnote_layout_unmodelled,
         note_order: st.note_order,
         note_sep_size: 0.0,
@@ -4097,82 +4186,7 @@ fn parse_document_inner(
     }
 }
 
-/// The column footnote flow supports standard rule-only separators. A
-/// custom separator is a formatted paragraph in its own right and cannot
-/// be replaced by the standard rule without an explicit partial result.
-pub(crate) fn standard_footnote_separators(xml: &str) -> bool {
-    let mut r = reader(xml);
-    let mut active: Option<&'static [u8]> = None;
-    let mut paragraphs = 0;
-    let mut markers = 0;
-    while let Ok(ev) = r.read_event() {
-        let is_empty = matches!(ev, Event::Empty(_));
-        match ev {
-            Event::Start(e) | Event::Empty(e) => {
-                let name = e.local_name();
-                let name = name.as_ref();
-                if name == b"footnote" {
-                    active = match attr(&e, b"type").as_deref() {
-                        None | Some("normal") => None,
-                        Some("separator") => Some(b"separator"),
-                        Some("continuationSeparator") => Some(b"continuationSeparator"),
-                        _ => return false,
-                    };
-                    paragraphs = 0;
-                    markers = 0;
-                    if is_empty && active.is_some() {
-                        return false;
-                    }
-                    continue;
-                }
-                let Some(marker) = active else { continue };
-                if name == marker {
-                    markers += 1;
-                } else {
-                    match name {
-                        b"p" => paragraphs += 1,
-                        b"r" | b"pPr" | b"rPr" | b"lang" | b"noProof" => {}
-                        // Standard Word separator: no margin gaps, single line,
-                        // optionally written as a direct spacing declaration.
-                        b"spacing" => {
-                            for key in [b"before".as_slice(), b"after".as_slice()] {
-                                if attr(&e, key).is_some_and(|v| v != "0") {
-                                    return false;
-                                }
-                            }
-                            if attr(&e, b"line").is_some_and(|v| v != "240")
-                                || attr(&e, b"lineRule").is_some_and(|v| v != "auto")
-                                || attr(&e, b"beforeAutospacing")
-                                    .is_some_and(|v| !matches!(v.as_str(), "0" | "false" | "off"))
-                                || attr(&e, b"afterAutospacing")
-                                    .is_some_and(|v| !matches!(v.as_str(), "0" | "false" | "off"))
-                            {
-                                return false;
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-            Event::End(e) if e.local_name().as_ref() == b"footnote" => {
-                if active.take().is_some() && (paragraphs != 1 || markers != 1) {
-                    return false;
-                }
-            }
-            Event::Text(t)
-                if active.is_some() && t.as_ref().iter().any(|b| !b.is_ascii_whitespace()) =>
-            {
-                return false;
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    active.is_none()
-}
-
-/// Footnote text of `word/footnotes.xml`, keyed by printed number. Separator notes carry a
-/// type and share none of the text, so they are skipped.
+/// Footnote text keyed by printed number; the two typed separator stories have no printed number.
 pub fn parse_footnotes(
     xml: &str,
     styles: &StyleTable,
@@ -4181,12 +4195,184 @@ pub fn parse_footnotes(
     links: &HashMap<String, String>,
     numbers: &HashMap<u32, u32>,
 ) -> HashMap<u32, Vec<Block>> {
-    parse_footnotes_with_separator(xml, styles, theme, media, links, numbers).0
+    parse_footnotes_with_separator(xml, styles, theme, media, links, numbers).notes
 }
 
-/// Layout draws a rule, omitting any other content in the ordinary separator.
-/// Reuse the parsed runs so that hidden text and empty markers do not count.
-/// The continuation separator is separate and may never be used.
+#[derive(Default)]
+pub(crate) struct ParsedFootnotes {
+    pub notes: HashMap<u32, Vec<Block>>,
+    pub separators: [FootnoteSeparator; 2],
+    pub unmodelled: bool,
+}
+
+// Keep the existing Word-calibrated geometry for plain rule-only separators.
+// An explicit empty paragraph is a deliberate replacement for the rule.
+fn plain_separator(blocks: &[Block], continuation: bool) -> bool {
+    let [Block::Para(p)] = blocks else {
+        return false;
+    };
+    let [run] = p.runs.as_slice() else {
+        return false;
+    };
+    let marker = if continuation {
+        CONTINUATION_RULE
+    } else {
+        FOOTNOTE_RULE
+    };
+    run.text.chars().eq([marker])
+        && run.format.hidden != Some(true)
+        && run.format.color.is_none()
+        && run.format.highlight.is_none()
+        && run.format.shade.is_none()
+        && p.shade.is_none()
+        && !p.borders.active()
+        && p.align == Align::Left
+        && p.first_indent == 0.0
+        && p.left_indent == 0.0
+        && p.right_indent == 0.0
+}
+
+// A separator is a separate block story. Reusing the header parser keeps
+// floating drawing content out of the enclosing run and isolates field state
+// from both the next separator and the regular footnotes.
+fn parse_separator(
+    xml: &str,
+    continuation: bool,
+    styles: &StyleTable,
+    theme: &Theme,
+    media: &HashMap<String, usize>,
+    links: &HashMap<String, String>,
+) -> FootnoteSeparator {
+    let doc = parse_document_inner(
+        &format!("<w:hdr>{xml}</w:hdr>"),
+        styles,
+        theme,
+        media,
+        links,
+        None,
+        StoryParseKind::FootnoteSeparator,
+    );
+    let mut blocks = doc.blocks;
+    let mut partial =
+        doc.dropped_images > 0 || doc.unmodelled_inline_items > 0 || blocks.is_empty();
+    let mut custom = false;
+    let mut dynamic = false;
+    let mut anchors = 0;
+    let mut in_table = 0usize;
+    let mut in_anchor = false;
+    let mut scan = reader(xml);
+    while let Ok(ev) = scan.read_event() {
+        let empty = matches!(ev, Event::Empty(_));
+        match ev {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"p"
+                | b"r"
+                | b"pPr"
+                | b"rPr"
+                | b"lang"
+                | b"noProof"
+                | b"separator"
+                | b"continuationSeparator" => {}
+                b"spacing" => {
+                    custom |= [b"before".as_slice(), b"after"]
+                        .iter()
+                        .any(|k| attr(&e, k).is_some_and(|v| v != "0"))
+                        || attr(&e, b"line").is_some_and(|v| v != "240")
+                        || attr(&e, b"lineRule").is_some_and(|v| v != "auto")
+                        || attr(&e, b"beforeAutospacing").is_some()
+                        || attr(&e, b"afterAutospacing").is_some();
+                }
+                b"tbl" => in_table += usize::from(!empty),
+                b"anchor" => {
+                    anchors += 1;
+                    partial |= in_table > 0 || in_anchor;
+                    in_anchor = !empty;
+                }
+                b"fldChar" | b"fldSimple" => {
+                    dynamic = true;
+                    partial |= in_anchor;
+                }
+                b"hyperlink" | b"object" | b"altChunk" | b"numPr" | b"footnoteReference"
+                | b"ruby" | b"endnoteReference" | b"footnoteRef" | b"endnoteRef"
+                | b"wrapThrough" | b"wrapTight" => partial = true,
+                _ => custom = true,
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                b"anchor" => in_anchor = false,
+                b"tbl" => in_table = in_table.saturating_sub(1),
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let mut shapes = Vec::new();
+    if anchors > 0 {
+        shapes = parse_header_shapes(xml, styles, theme, media, links);
+        partial |= anchors != shapes.len();
+    }
+    if xml.contains("pict") {
+        let vml = parse_vml_shapes(xml);
+        partial |= unsupported_hf_vml_textboxes(xml) > 0 || (vml.is_empty() && anchors == 0);
+        shapes.extend(vml);
+    }
+    for shape in &mut shapes {
+        partial |= shape.wrap_square.is_some()
+            || shape.wrap_top_bottom.is_some()
+            || matches!(shape.from_h, AnchorFrom::Other | AnchorFrom::Character)
+            || shape.from_v == AnchorFrom::Other;
+        // Word positions even a page-relative vertical offset at the
+        // containing separator paragraph, including on continuation pages.
+        shape.from_v = AnchorFrom::Paragraph;
+        // A trailing paragraph gap below the visible text can extend beyond
+        // the box without clipping any ink in a top-aligned text box.
+        if shape.vert_anchor == 0 {
+            if let Some(Block::Para(p)) = shape.text.last_mut() {
+                p.after = 0.0;
+            }
+        }
+    }
+    let continuation_gap =
+        continuation && matches!(blocks.last(), Some(Block::Para(p)) if p.after > 0.0);
+    if !custom
+        && !partial
+        && !continuation_gap
+        && !dynamic
+        && shapes.is_empty()
+        && plain_separator(&blocks, continuation)
+    {
+        return FootnoteSeparator::default();
+    }
+    // Forced breaks cannot split the reserved slot. Tables and pictures use
+    // the same non-paginating region layout as other repeating stories.
+    blocks.retain_mut(|b| match b {
+        Block::Para(p) => {
+            partial |= p.page_break_before;
+            p.page_break_before = false;
+            p.snap_to_grid = false;
+            true
+        }
+        Block::Table(_) | Block::Image(_) => true,
+        _ => {
+            partial = true;
+            false
+        }
+    });
+    // Word supplies a single-spaced paragraph mark after a terminal table.
+    if matches!(blocks.last(), Some(Block::Table(_))) {
+        blocks.push(Block::Para(Paragraph {
+            mark: styles.base_format(),
+            ..Paragraph::default()
+        }));
+    }
+    FootnoteSeparator {
+        blocks,
+        shapes,
+        dynamic,
+        partial,
+    }
+}
+
 pub(crate) fn parse_footnotes_with_separator(
     xml: &str,
     styles: &StyleTable,
@@ -4194,68 +4380,69 @@ pub(crate) fn parse_footnotes_with_separator(
     media: &HashMap<String, usize>,
     links: &HashMap<String, String>,
     numbers: &HashMap<u32, u32>,
-) -> (HashMap<u32, Vec<Block>>, bool) {
+) -> ParsedFootnotes {
     let mut st = State::new(theme, media, links);
-    let mut out = HashMap::new();
-    let mut cur: Option<u32> = None;
-    let mut separator = false;
-    let mut omitted = false;
+    let mut out = ParsedFootnotes::default();
+    let mut defined = [false; 2];
     let mut r = reader(xml);
     while let Ok(ev) = r.read_event() {
+        let empty = matches!(ev, Event::Empty(_));
         match ev {
-            Event::Start(e) => {
-                let name = e.local_name().as_ref().to_vec();
+            Event::Start(e) | Event::Empty(e) => {
+                let name = e.local_name();
+                let name = name.as_ref();
                 if name == b"footnote" {
-                    let id = attr(&e, b"id").and_then(|v| v.parse::<u32>().ok());
-                    let kind = attr(&e, b"type");
-                    separator = kind.as_deref() == Some("separator");
-                    let typed = kind.is_some_and(|v| !v.is_empty() && v != "normal");
-                    cur = match id {
-                        Some(id) if !typed => numbers.get(&id).copied(),
-                        _ => None,
-                    };
                     st.blocks.clear();
-                    st.cur_note = cur;
+                    st.cur_note = None;
+                    st.dropped = 0;
+                    st.unmodelled_inline_items = 0;
+                    match attr(&e, b"type").as_deref() {
+                        Some(kind @ ("separator" | "continuationSeparator")) => {
+                            let continuation = kind == "continuationSeparator";
+                            let index = usize::from(continuation);
+                            defined[index] = true;
+                            if empty {
+                                out.separators[index].partial = true;
+                            } else if let Ok(raw) = r.read_text(e.name()) {
+                                out.separators[index] = parse_separator(
+                                    &raw,
+                                    continuation,
+                                    styles,
+                                    theme,
+                                    media,
+                                    links,
+                                );
+                            } else {
+                                out.separators[index].partial = true;
+                            }
+                        }
+                        None | Some("" | "normal") if !empty => {
+                            st.cur_note = attr(&e, b"id")
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .and_then(|id| numbers.get(&id).copied());
+                        }
+                        None | Some("" | "normal") => {}
+                        _ => out.unmodelled = true,
+                    }
+                    continue;
                 }
-                st.open(&name, &e, styles);
-            }
-            Event::Empty(e) => {
-                let name = e.local_name().as_ref().to_vec();
-                st.open(&name, &e, styles);
-                st.close(&name, styles);
-            }
-            Event::Text(t) => {
-                if st.in_t || st.in_instr {
-                    let s = unescape(&String::from_utf8_lossy(t.as_ref()));
-                    st.push_text(&s);
+                st.open(name, &e, styles);
+                if empty {
+                    st.close(name, styles);
                 }
             }
-            Event::CData(t) => {
-                if st.in_t || st.in_instr {
-                    let s = String::from_utf8_lossy(t.as_ref()).into_owned();
-                    st.push_text(&s);
-                }
+            Event::Text(t) if st.in_t || st.in_instr => {
+                st.push_text(&unescape(&String::from_utf8_lossy(t.as_ref())));
+            }
+            Event::CData(t) if st.in_t || st.in_instr => {
+                st.push_text(&String::from_utf8_lossy(t.as_ref()));
             }
             Event::End(e) => {
                 let name = local_end(e.name().as_ref());
                 if name == b"footnote" {
-                    if let Some(n) = cur.take() {
-                        out.insert(n, std::mem::take(&mut st.blocks));
-                    } else if separator {
-                        omitted |= st.blocks.iter().any(|block| match block {
-                            Block::Image(_) | Block::Table(_) => true,
-                            Block::Para(p) => p.runs.iter().any(|run| {
-                                run.format.hidden != Some(true)
-                                    && (run.image.is_some()
-                                        || run.math.is_some()
-                                        || run.text.chars().any(|c| {
-                                            !c.is_whitespace() && !crate::is_layout_mark(c)
-                                        }))
-                            }),
-                            _ => false,
-                        });
+                    if let Some(n) = st.cur_note.take() {
+                        out.notes.insert(n, std::mem::take(&mut st.blocks));
                     }
-                    st.cur_note = None;
                     continue;
                 }
                 st.close(&name, styles);
@@ -4264,7 +4451,27 @@ pub(crate) fn parse_footnotes_with_separator(
             _ => {}
         }
     }
-    (out, omitted)
+    // An omitted story has a built-in single-spaced rule with no paragraph
+    // gap. An authored empty paragraph deliberately suppresses that rule.
+    for (i, marker) in [FOOTNOTE_RULE, CONTINUATION_RULE].into_iter().enumerate() {
+        if !defined[i] {
+            let base = styles.base_format();
+            let run = Run {
+                text: marker.to_string(),
+                format: Format {
+                    font_ascii: base.font_ascii,
+                    size_hp: base.size_hp,
+                    ..Format::default()
+                },
+                ..Run::default()
+            };
+            out.separators[i].blocks.push(Block::Para(Paragraph {
+                runs: vec![run],
+                ..Paragraph::default()
+            }));
+        }
+    }
+    out
 }
 
 /// Endnote text blocks of `word/endnotes.xml` keyed by `w:id` (only ids in `marks`, so unreferenced

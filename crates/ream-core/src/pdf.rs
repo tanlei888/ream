@@ -6,7 +6,49 @@ use crate::font::FontSet;
 use crate::layout::{
     Layout, PageGraphic, ShapeGeometry, DEC_BOLD, DEC_ITALIC, DEC_STRIKE, DEC_UNDERLINE,
 };
-use crate::model::{BorderKind, BorderStroke};
+use crate::model::{BorderKind, BorderStroke, ShadingPattern};
+
+/// Recover the vertical ink envelope of one independently laid-out equation.
+/// Word uses this envelope for baseline text in a linear equation, but not
+/// for its fraction operands or raised scripts. The layout's terminal extent
+/// marker identifies the equation without crossing into neighboring text.
+fn linear_math_background(
+    glyphs: &[crate::layout::Glyph],
+    at: usize,
+) -> (usize, Option<(f32, f32)>) {
+    use crate::layout::{MATH_EXTENT, MATH_GLYPH, MATH_RULE};
+    let belongs = |g: &crate::layout::Glyph| g.dec & (MATH_GLYPH | MATH_RULE) != 0;
+    let mut start = at;
+    while start > 0 && belongs(&glyphs[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at + 1;
+    while end < glyphs.len() && belongs(&glyphs[end]) {
+        end += 1;
+    }
+    let Some(extent) = glyphs.get(end).filter(|g| g.dec & MATH_EXTENT != 0) else {
+        return (end, None);
+    };
+    let group = &glyphs[start..end];
+    // Rules and overlapping horizontal rows (fractions, matrices, etc.) have
+    // their own ink boxes. Only share the marked envelope in linear groups,
+    // optionally followed/interspersed by smaller, horizontally disjoint scripts.
+    let baseline_size = group
+        .iter()
+        .filter(|g| g.rise == 0.0)
+        .map(|g| g.size)
+        .fold(f32::INFINITY, f32::min);
+    let linear = baseline_size.is_finite()
+        && group.iter().all(|g| g.dec & MATH_RULE == 0)
+        && (group.iter().all(|g| g.rise == 0.0)
+            || (group
+                .iter()
+                .all(|g| g.rise == 0.0 || g.size < baseline_size)
+                && group
+                    .windows(2)
+                    .all(|pair| pair[0].x + pair[0].adv <= pair[1].x + 0.01)));
+    (end + 1, linear.then_some((extent.rise, -extent.pos_rise)))
+}
 
 /// Native interpretation of Word's special border motifs. Word's own PDF
 /// exporter uses fixed-size raster masks (and sometimes blank vertical masks).
@@ -312,13 +354,12 @@ fn page_annots(
 ) -> Vec<Annot> {
     let mut out = Vec::new();
     for line in page.all_lines() {
-        let mut i = 0;
-        let g = &line.glyphs;
-        while i < g.len() {
-            let uri = g[i].link;
-            let start = i;
-            while i < g.len() && g[i].link == uri {
-                i += 1;
+        let mut glyphs = crate::layout::without_tabs(&line.glyphs).peekable();
+        while let Some(first) = glyphs.next() {
+            let uri = first.link;
+            let mut last = first;
+            while let Some(next) = glyphs.next_if(|g| g.link == uri) {
+                last = next;
             }
             let Some(target) = links.get(uri as usize).filter(|_| uri != u16::MAX) else {
                 continue;
@@ -328,12 +369,11 @@ fn page_annots(
                     continue;
                 }
             }
-            let seg = &g[start..i];
             out.push(Annot {
-                x0: page.setup.margin_left + seg[0].x,
-                x1: page.setup.margin_left + seg[seg.len() - 1].x + seg[seg.len() - 1].adv,
-                y0: line.baseline - seg[0].size * 0.86,
-                y1: line.baseline + seg[0].size * 0.26,
+                x0: page.setup.margin_left + first.x,
+                x1: page.setup.margin_left + last.x + last.adv,
+                y0: line.baseline - first.size * 0.86,
+                y1: line.baseline + first.size * 0.26,
                 uri,
             });
         }
@@ -525,6 +565,43 @@ fn graphic_path(
     p
 }
 
+/// Word tiles a two-color 8 by 8 mask at 600 dpi. Bits run from the
+/// top-left, MSB first. A zero selects the foreground. Keep the page
+/// origin fixed across separate runs, tab advances and wrapped lines.
+fn write_hatch(w: &mut Writer, obj: usize, paint: ShadingPattern, height: f32) {
+    use crate::model::Hatch::*;
+    let mask: [u8; 8] = match paint.hatch {
+        HorzStripe => [0, 0, 0, 0, 255, 255, 255, 255],
+        VertStripe => [0x0f; 8],
+        ReverseDiagStripe => std::array::from_fn(|i| 0x0fu8.rotate_right(i as u32)),
+        DiagStripe => std::array::from_fn(|i| 0xf0u8.rotate_left(i as u32)),
+        HorzCross => [0x0f, 0x0f, 0x0f, 0x0f, 0xf0, 0xf0, 0xf0, 0xf0],
+        DiagCross => [0, 0x81, 0xc3, 0x81, 0, 0x18, 0x3c, 0x18],
+        ThinHorzStripe => [0, 0, 255, 255, 255, 255, 255, 255],
+        ThinVertStripe => [0x3f; 8],
+        ThinReverseDiagStripe => std::array::from_fn(|i| 0x3fu8.rotate_right(i as u32)),
+        ThinDiagStripe => std::array::from_fn(|i| 0xfcu8.rotate_left(i as u32)),
+        ThinHorzCross => [0, 0, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f],
+        ThinDiagCross => [0x27, 0x8f, 0x8f, 0x27, 0x72, 0xf8, 0xf8, 0x72],
+    };
+    let tile = "q 0.96 0 0 0.96 0 0 cm /Tile Do Q";
+    w.begin(obj);
+    w.raw(&format!(
+        "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [0 0 0.96 0.96] /XStep 0.96 /YStep 0.96 /Matrix [1 0 0 1 0 {height:.2}] /Resources << /XObject << /Tile {} 0 R >> >> /Length {} >>\nstream\n{tile}\nendstream\n",
+        obj + 1, tile.len()
+    ));
+    w.end();
+    w.begin(obj + 1);
+    let [r, g, b] = paint.foreground;
+    let [x, y, z] = paint.background;
+    w.raw(&format!(
+        "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace [/Indexed /DeviceRGB 1 <{r:02X}{g:02X}{b:02X}{x:02X}{y:02X}{z:02X}>] /BitsPerComponent 1 /Interpolate false /Length 8 >>\nstream\n"
+    ));
+    w.buf.extend_from_slice(&mask);
+    w.raw("\nendstream\n");
+    w.end();
+}
+
 pub fn write_pdf(
     layout: &Layout,
     set: &FontSet,
@@ -571,7 +648,7 @@ pub(crate) fn write_pdf_report(
     let mut invalid_slot = false;
     let mut cid_overflow = false;
     let mut record = |g: &crate::layout::Glyph| {
-        if g.dec & (crate::layout::MATH_RULE | crate::layout::MATH_EXTENT) != 0 {
+        if g.ch == '\t' || g.dec & (crate::layout::MATH_RULE | crate::layout::MATH_EXTENT) != 0 {
             return;
         }
         let k = g.slot as usize;
@@ -824,7 +901,7 @@ pub(crate) fn write_pdf_report(
                 PageGraphic::Line { alpha, .. } | PageGraphic::Path { alpha, .. } => {
                     alphas.push(*alpha)
                 }
-                PageGraphic::TableEdge { .. } => {}
+                PageGraphic::TableEdge { .. } | PageGraphic::PatternRect { .. } => {}
             }
         }
         for a in alphas {
@@ -838,7 +915,33 @@ pub(crate) fn write_pdf_report(
         }
     }
 
+    let mut hatches = BTreeMap::new();
     for (i, page) in layout.pages.iter().enumerate() {
+        let height = page.setup.height.to_bits();
+        let mut patterns = String::new();
+        let mut used_patterns = std::collections::BTreeSet::new();
+        for paint in page
+            .all_lines()
+            .filter(|line| line.box_offsets.is_some())
+            .flat_map(|line| line.glyphs.iter().filter_map(|g| g.pattern))
+            .chain(page.rects.iter().filter_map(|r| r.pattern))
+            .chain(page.all_graphics().filter_map(|g| match g {
+                PageGraphic::PatternRect { pattern, .. } => Some(*pattern),
+                _ => None,
+            }))
+        {
+            if used_patterns.insert(paint) {
+                let obj = hatches.entry((paint, height)).or_insert_with(|| {
+                    let obj = next_obj;
+                    next_obj += 2;
+                    obj
+                });
+                patterns.push_str(&format!("/P{obj} {obj} 0 R "));
+            }
+        }
+        if !patterns.is_empty() {
+            patterns = format!("/Pattern << {patterns}>> ");
+        }
         let mut xres = String::new();
         let mut seen = std::collections::BTreeSet::new();
         for im in page.all_images() {
@@ -869,7 +972,7 @@ pub(crate) fn write_pdf_report(
                 PageGraphic::Line { alpha, .. } | PageGraphic::Path { alpha, .. } => {
                     want_gs.push(*alpha)
                 }
-                PageGraphic::TableEdge { .. } => {}
+                PageGraphic::TableEdge { .. } | PageGraphic::PatternRect { .. } => {}
             }
         }
         for alpha in want_gs {
@@ -898,7 +1001,7 @@ pub(crate) fn write_pdf_report(
         };
         w.begin(first_page + i);
         w.raw(&format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << {}>> {}{}>> /Contents {} 0 R {}>>\n",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << {}>> {}{}{patterns}>> /Contents {} 0 R {}>>\n",
             page.setup.width,
             page.setup.height,
             font_res,
@@ -974,7 +1077,21 @@ pub(crate) fn write_pdf_report(
             }
             cs.push_str("Q\n");
         };
+        let paint_pattern =
+            |cs: &mut String, pattern: ShadingPattern, x: f32, y: f32, w: f32, h: f32| {
+                let obj = hatches[&(pattern, height)];
+                cs.push_str(&format!(
+                    "q /Pattern cs /P{obj} scn {x:.2} {y:.2} {w:.2} {h:.2} re f Q\n"
+                ));
+            };
         let paint_graphic = |cs: &mut String, g: &PageGraphic| match g {
+            PageGraphic::PatternRect {
+                x,
+                y,
+                w,
+                h,
+                pattern,
+            } => paint_pattern(cs, *pattern, *x, *y, *w, *h),
             PageGraphic::Rect {
                 x,
                 y,
@@ -1111,43 +1228,82 @@ pub(crate) fn write_pdf_report(
                 ));
             }
         };
-        let paint_lines = |cs: &mut String, lines: &[crate::layout::Line]| {
-            let mut decos: Vec<(f32, f32, f32, f32, f32, u32)> = Vec::new();
-            let mut cur_color = 0u32;
-            // Paint text backgrounds before any text, using the final justified positions
-            // and the actual line-box height, not the individual glyph's font size.
+        // Inline images can have transparent pixels. Paint run bands under
+        // those images, above the paragraph and cell fills.
+        let math_faces = std::cell::OnceCell::new();
+        let paint_backgrounds = |cs: &mut String, lines: &[crate::layout::Line]| {
             for line in lines {
-                let Some([top, bottom]) = line.box_offsets else {
+                let Some([top, _]) = line.box_offsets else {
                     continue;
                 };
+                let bottom = top - line.background_height;
                 let mut i = 0;
+                let mut math_end = 0;
+                let mut math_band = None;
                 while i < line.glyphs.len() {
                     let g = &line.glyphs[i];
-                    let Some(color) = g.highlight else {
+                    let math = g.dec & crate::layout::MATH_GLYPH != 0;
+                    if math && i >= math_end {
+                        (math_end, math_band) = linear_math_background(&line.glyphs, i);
+                    }
+                    if g.highlight.is_none() && g.pattern.is_none() {
                         i += 1;
                         continue;
                     };
                     let left = g.x;
                     let mut right = g.x + g.adv;
+                    // Nested operands and scripts keep their own ink bounds.
+                    // Baseline runs in a proven linear group share its envelope.
+                    let (top, bottom) = if math {
+                        let faces = math_faces.get_or_init(|| set.faces());
+                        let Some(face) = faces.get(g.slot as usize).and_then(Option::as_ref) else {
+                            i += 1;
+                            continue;
+                        };
+                        let Some(bounds) = face.glyph_bounding_box(ttf_parser::GlyphId(g.gid))
+                        else {
+                            i += 1;
+                            continue;
+                        };
+                        let scale = g.size / face.units_per_em() as f32;
+                        let own = (
+                            g.rise + bounds.y_max as f32 * scale,
+                            g.rise + bounds.y_min as f32 * scale,
+                        );
+                        if g.rise == 0.0 {
+                            math_band.unwrap_or(own)
+                        } else {
+                            own
+                        }
+                    } else {
+                        (top, bottom)
+                    };
                     i += 1;
-                    while i < line.glyphs.len() {
+                    while !math && i < line.glyphs.len() {
                         let next = &line.glyphs[i];
-                        if next.highlight != Some(color) {
+                        if next.dec & crate::layout::MATH_GLYPH != 0
+                            || next.highlight != g.highlight
+                            || next.pattern != g.pattern
+                        {
                             break;
                         }
                         right = right.max(next.x + next.adv);
                         i += 1;
                     }
                     if right > left && top > bottom {
-                        let r = ((color >> 16) & 255) as f32 / 255.;
-                        let g = ((color >> 8) & 255) as f32 / 255.;
-                        let b = (color & 255) as f32 / 255.;
                         cs.push_str("q ");
-                        if r == g && g == b {
-                            // Word writes neutral highlights using PDF DeviceGray.
-                            cs.push_str(&format!("{:.3} g ", r));
-                        } else {
-                            cs.push_str(&format!("{:.3} {:.3} {:.3} rg ", r, g, b));
+                        if let Some(paint) = g.pattern {
+                            let obj = hatches[&(paint, height)];
+                            cs.push_str(&format!("/Pattern cs /P{obj} scn "));
+                        } else if let Some(color) = g.highlight {
+                            let r = ((color >> 16) & 255) as f32 / 255.;
+                            let g = ((color >> 8) & 255) as f32 / 255.;
+                            let b = (color & 255) as f32 / 255.;
+                            if r == g && g == b {
+                                cs.push_str(&format!("{:.3} g ", r));
+                            } else {
+                                cs.push_str(&format!("{:.3} {:.3} {:.3} rg ", r, g, b));
+                            }
                         }
                         cs.push_str(&format!(
                             "{:.2} {:.2} {:.2} {:.2} re f Q\n",
@@ -1159,13 +1315,27 @@ pub(crate) fn write_pdf_report(
                     }
                 }
             }
+        };
+        let paint_lines = |cs: &mut String, lines: &[crate::layout::Line]| {
+            let mut decos: Vec<(f32, f32, f32, f32, f32, u32)> = Vec::new();
+            let mut cur_color = 0u32;
             cs.push_str("BT\n");
             for line in lines {
                 if line.glyphs.is_empty() {
                     continue;
                 }
                 let mut i = 0;
-                let g = &line.glyphs;
+                // Preserve the existing TJ offsets and decoration spans across
+                // tabs. Only lines with a background marker need a scratch buffer.
+                let ink;
+                let g = if line.glyphs.iter().any(|g| g.ch == '\t') {
+                    ink = crate::layout::without_tabs(&line.glyphs)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    &ink
+                } else {
+                    &line.glyphs
+                };
                 while i < g.len() {
                     let size = g[i].size;
                     let dec = g[i].dec;
@@ -1291,6 +1461,7 @@ pub(crate) fn write_pdf_report(
             for g in &layer.graphics {
                 paint_graphic(cs, g);
             }
+            paint_backgrounds(cs, &layer.lines);
             for im in &layer.images {
                 paint_image(cs, im);
             }
@@ -1303,10 +1474,23 @@ pub(crate) fn write_pdf_report(
             paint_layer(&mut cs, layer);
         }
         // Table/cell background fills sit behind placed images and text.
-        if page.rects.iter().any(|r| r.fill.is_some()) {
+        if page
+            .rects
+            .iter()
+            .any(|r| r.fill.is_some() || r.pattern.is_some())
+        {
             cs.push_str("q\n");
             for r in &page.rects {
-                if let Some(c) = r.fill {
+                if let Some(pattern) = r.pattern {
+                    paint_pattern(
+                        &mut cs,
+                        pattern,
+                        page.setup.margin_left + r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                    );
+                } else if let Some(c) = r.fill {
                     let (rr, gg, bb) = ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
                     if r.paragraph_band && rr == gg && gg == bb {
                         cs.push_str(&format!(
@@ -1333,6 +1517,7 @@ pub(crate) fn write_pdf_report(
             }
             cs.push_str("Q\n");
         }
+        paint_backgrounds(&mut cs, &page.lines);
         for im in &page.images {
             paint_image(&mut cs, im);
         }
@@ -1731,6 +1916,9 @@ pub(crate) fn write_pdf_report(
         w.end();
     }
 
+    for ((paint, height), obj) in hatches {
+        write_hatch(&mut w, obj, paint, f32::from_bits(height));
+    }
     let bytes = w.finish();
     let mut f = std::fs::File::create(out)?;
     f.write_all(&bytes)?;

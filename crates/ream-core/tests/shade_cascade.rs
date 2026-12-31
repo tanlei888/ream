@@ -93,10 +93,13 @@ fn content_control_properties_cannot_repaint_the_enclosing_cell() {
 }
 
 #[test]
-fn cell_nil_inherits_and_clear_auto_resets_in_styles_and_direct_formatting() {
+fn direct_cell_nil_inherits_but_style_nil_and_clear_auto_reset() {
     for (child, direct, expected) in [
+        ("", "", Some(0x0000ff)),
         ("", NIL, Some(0x0000ff)),
-        (NIL, "", Some(0x0000ff)),
+        (NIL, "", None),
+        (NIL, NIL, None),
+        (r#"<w:shd w:val="nil"/>"#, "", None),
         (YELLOW, NIL, Some(0xffff00)),
         ("", AUTO, None),
         (AUTO, NIL, None),

@@ -412,3 +412,31 @@ fn direct_run_color_and_cell_shade_beat_tbl_style_cond() {
         .iter()
         .any(|r| r.fill == Some(0x000000) && b >= r.y && b <= r.y + r.h));
 }
+
+#[test]
+fn automatic_ink_uses_the_shade_beneath_the_highlight() {
+    let body = r#"<w:p>
+      <w:r><w:rPr><w:shd w:val="pct75"/></w:rPr><w:t>A</w:t></w:r>
+      <w:r><w:rPr><w:shd w:val="pct80"/></w:rPr><w:t>B</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="auto"/><w:highlight w:val="red"/><w:shd w:val="solid" w:color="auto"/></w:rPr><w:t>C</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="000000"/><w:shd w:val="solid" w:color="auto"/></w:rPr><w:t>D</w:t></w:r>
+    </w:p>
+    <w:tbl><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:fill="0000FF"/></w:tcPr><w:p>
+      <w:r><w:t>E</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="auto"/><w:highlight w:val="red"/></w:rPr><w:t>F</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="000000"/></w:rPr><w:t>G</w:t></w:r>
+      <w:r><w:rPr><w:shd w:val="clear" w:fill="FFFF00"/></w:rPr><w:t>H</w:t></w:r>
+    </w:p></w:tc></w:tr></w:tbl>"#;
+    let (lo, _) = lay(&parse_both(body, "")).expect("test font");
+    for (text, expected) in [
+        ("ABCD", [0, 0xffffff, 0xffffff, 0]),
+        ("EFGH", [0xffffff, 0xffffff, 0, 0]),
+    ] {
+        let colors: Vec<_> = line_of(&lo, text)
+            .glyphs
+            .iter()
+            .map(|g| g.color.unwrap_or(0))
+            .collect();
+        assert_eq!(colors, expected, "{text}");
+    }
+}

@@ -123,6 +123,7 @@ ream --version
 |---|---|
 | `--font <path>` | Base font file (`.ttf`, `.ttc`, `.otf`). Precedence: `--font` > `REAM_FONT` environment variable > platform candidate list. |
 | `--size <pt>` | Font size used when a document declares none; defaults to `10.5` pt. |
+| `--default-tab <pt>` | Fallback tab interval when the document omits it (36 pt by default; `21` matches Word installations that use 420 twips). Explicit document settings take precedence. |
 | `--single` | Force one font for every character, for glyph-level comparison against Word. |
 | `--strict` | Return nonzero for known omissions/unsupported text layout, retain the partial PDF for inspection. |
 | `--out-dir <dir>` | Output directory for batch conversion. Required with multiple input files or folder inputs; folders expand to their direct `.docx` children (non-recursive, sorted). Duplicate stems become `name-2.pdf`, `name-3.pdf`. |

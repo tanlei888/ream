@@ -21,6 +21,8 @@ pub enum StyleKind {
 pub struct CondProps {
     pub fmt: Format,
     pub shade: Option<u32>,
+    /// Paragraph shading declared by this region, independent of tcPr and rPr.
+    pub paragraph_shade: Option<ParagraphShade>,
     pub cell: CellStyleProps,
 }
 
@@ -29,7 +31,7 @@ pub struct CondProps {
 pub struct CellStyleProps {
     pub(crate) margins: [Option<f32>; 4],
     pub(crate) valign: Option<VAlign>,
-    pub(crate) shade: Option<Option<u32>>,
+    pub(crate) shade: Option<ParagraphShade>,
     pub(crate) borders: [Option<BorderStroke>; 6],
 }
 impl CellStyleProps {
@@ -92,7 +94,7 @@ impl CellStyleProps {
         };
         self.borders[i] = Some(table_border_stroke(e, theme));
     }
-    fn property(&mut self, name: &[u8], e: &BytesStart<'_>) {
+    fn property(&mut self, name: &[u8], e: &BytesStart<'_>, theme: &Theme) {
         match name {
             b"vAlign" => {
                 self.valign = Some(match attr(e, b"val").as_deref() {
@@ -102,22 +104,21 @@ impl CellStyleProps {
                 })
             }
             b"shd" => {
-                if let Some(fill) = parse_cell_shade(e) {
-                    self.shade = Some(fill);
-                }
+                // In a table style Word treats nil as a reset of the parent
+                // style's shading. Direct cell nil leaves the style in force.
+                self.shade = Some(parse_cell_shade(e, theme).unwrap_or(ParagraphShade::Clear));
             }
             _ => {}
         }
     }
 }
 
-/// Word treats nil as an absent cell property. An explicit clear/auto
-/// overrides an inherited fill with no color.
-pub(crate) fn parse_cell_shade(e: &BytesStart<'_>) -> Option<Option<u32>> {
-    if attr(e, b"val").as_deref() == Some("nil") {
-        return None;
+/// Legacy producers sometimes omit the pattern on a cell with an explicit fill.
+pub(crate) fn parse_cell_shade(e: &BytesStart<'_>, theme: &Theme) -> Option<ParagraphShade> {
+    if attr(e, b"val").is_none() {
+        return Some(clear_shade(e, theme));
     }
-    Some(attr(e, b"fill").and_then(|s| parse_color(&s)))
+    parse_shade(e, theme)
 }
 
 /// Declared table properties; unset values inherit and explicit zero/auto wins.
@@ -668,6 +669,7 @@ impl StyleTable {
             for (k, v) in m {
                 let e = out.entry(k.clone()).or_default();
                 e.fmt.overlay(&v.fmt);
+                e.paragraph_shade = v.paragraph_shade.or(e.paragraph_shade);
                 // Word replaces the inherited conditional tcPr group if a child
                 // supplies a nonempty cell-property group. Empty/rPr-only children
                 // retain the inherited cell declarations.
@@ -703,50 +705,129 @@ struct Ctx {
     depth: usize,
 }
 
-/// A clear pattern shows the fill. A 100% solid pattern shows the foreground.
-/// Keep other patterns visible to strict diagnostics, including unresolved colors.
-pub(crate) fn parse_run_shade(e: &BytesStart<'_>, theme: &Theme) -> Option<ParagraphShade> {
-    use ParagraphShade::{Solid, Unsupported};
-    match attr(e, b"val").as_deref() {
-        Some("clear") => {
-            if let Some(rgb) = word_theme_color(e, theme, true) {
-                Some(Solid(rgb))
-            } else {
-                parse_paragraph_shade(e)
-            }
-        }
-        Some("solid") => Some(
-            word_theme_color(e, theme, false)
-                .or_else(|| attr(e, b"color").and_then(|s| parse_color(&s)))
-                .map(Solid)
-                .unwrap_or(Unsupported),
-        ),
-        Some("nil") => None,
-        _ => Some(Unsupported),
+/// Pattern colors are independent. An absent or automatic color uses the
+/// default ink (black) or paper (white). Invalid colors remain diagnosable.
+fn pattern_color(e: &BytesStart<'_>, theme: &Theme, fill: bool) -> Option<u32> {
+    let (key, theme_key, auto): (&[u8], &[u8], u32) = if fill {
+        (b"fill", b"themeFill", 0xffffff)
+    } else {
+        (b"color", b"themeColor", 0)
+    };
+    // In Word, explicit theme "none" selects the automatic channel instead
+    // of the cached RGB. An omitted theme attribute still uses that RGB.
+    let themed = attr(e, theme_key);
+    if themed.as_deref() == Some("none") {
+        return Some(auto);
+    }
+    if let Some(rgb) = word_theme_color(e, theme, fill) {
+        return Some(rgb);
+    }
+    match attr(e, key).as_deref() {
+        Some("auto") | None => themed.is_none().then_some(auto),
+        Some(rgb) => parse_color(rgb),
     }
 }
 
-/// Word nil leaves an inherited backdrop unchanged; clear/auto removes it.
+/// ST_Shd names four half-percent boundaries by truncation. Word rounds
+/// the signed change from the background independently on each channel.
+fn percentage_shade(value: &str, fg: u32, bg: u32) -> Option<u32> {
+    let per_mille = match value.strip_prefix("pct")? {
+        "12" => 125,
+        "37" => 375,
+        "62" => 625,
+        "87" => 875,
+        p => {
+            let n = p.parse::<i32>().ok()?;
+            if !(5..=95).contains(&n) || n % 5 != 0 || p.starts_with(['0', '+']) {
+                return None;
+            }
+            n * 10
+        }
+    };
+    let channel = |shift: u32| {
+        let base = ((bg >> shift) & 255) as i32;
+        let delta = ((fg >> shift) & 255) as i32 - base;
+        let change = (delta.abs() * per_mille + 500) / 1000;
+        ((base + delta.signum() * change) as u32) << shift
+    };
+    Some(channel(16) | channel(8) | channel(0))
+}
+
+fn resolve_pattern(value: &str, fg: u32, bg: u32) -> Option<ParagraphShade> {
+    use crate::model::{Hatch::*, ShadingPattern};
+    if let Some(rgb) = percentage_shade(value, fg, bg) {
+        return Some(ParagraphShade::Solid(rgb));
+    }
+    let hatch = match value {
+        "horzStripe" => HorzStripe,
+        "vertStripe" => VertStripe,
+        "reverseDiagStripe" => ReverseDiagStripe,
+        "diagStripe" => DiagStripe,
+        "horzCross" => HorzCross,
+        "diagCross" => DiagCross,
+        "thinHorzStripe" => ThinHorzStripe,
+        "thinVertStripe" => ThinVertStripe,
+        "thinReverseDiagStripe" => ThinReverseDiagStripe,
+        "thinDiagStripe" => ThinDiagStripe,
+        "thinHorzCross" => ThinHorzCross,
+        "thinDiagCross" => ThinDiagCross,
+        _ => return None,
+    };
+    let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+    Some(ParagraphShade::Pattern(ShadingPattern {
+        hatch,
+        foreground: rgb(fg),
+        background: rgb(bg),
+    }))
+}
+
+/// A clear pattern shows only the fill. A solid pattern shows only the foreground.
+pub(crate) fn parse_shade(e: &BytesStart<'_>, theme: &Theme) -> Option<ParagraphShade> {
+    use ParagraphShade::{Solid, Unsupported};
+    let shade = match attr(e, b"val").as_deref() {
+        Some("clear") => Some(clear_shade(e, theme)),
+        Some("nil") => return None,
+        Some("solid") => pattern_color(e, theme, false).map(Solid),
+        Some(value) => pattern_color(e, theme, false)
+            .zip(pattern_color(e, theme, true))
+            .and_then(|(fg, bg)| resolve_pattern(value, fg, bg)),
+        None => None,
+    };
+    Some(shade.unwrap_or(Unsupported))
+}
+
+fn clear_shade(e: &BytesStart<'_>, theme: &Theme) -> ParagraphShade {
+    if let Some(rgb) = word_theme_color(e, theme, true) {
+        return ParagraphShade::Solid(rgb);
+    }
+    match attr(e, b"themeFill").as_deref() {
+        Some("none") => {} // Explicit automatic fill overrides cached RGB.
+        Some(_) => return ParagraphShade::Unsupported,
+        None => {
+            if let Some(rgb) = attr(e, b"fill").filter(|v| v != "auto") {
+                return parse_color(&rgb)
+                    .map(ParagraphShade::Solid)
+                    .unwrap_or(ParagraphShade::Unsupported);
+            }
+        }
+    }
+    // With an automatic background and an explicitly selected foreground,
+    // Word paints opaque white even though clear has no visible pattern.
+    // Automatic foreground and background together leave the layer transparent.
+    let explicit_foreground = attr(e, b"themeColor").as_deref() != Some("none")
+        && (word_theme_color(e, theme, false).is_some()
+            || attr(e, b"color").as_deref().and_then(parse_color).is_some());
+    if explicit_foreground {
+        ParagraphShade::Solid(0xffffff)
+    } else {
+        ParagraphShade::Clear
+    }
+}
+
+/// Parse a standalone property with the default theme. Document readers pass the
+/// actual theme to the common character, paragraph and cell shading resolver.
 pub fn parse_paragraph_shade(e: &BytesStart<'_>) -> Option<ParagraphShade> {
-    let val = attr(e, b"val");
-    if val.as_deref() == Some("nil") {
-        return None;
-    }
-    if val.as_deref() != Some("clear")
-        // Tint and shade only modify a selected theme color. With no theme
-        // color (including explicit "none"), the ordinary fill still applies.
-        || attr(e, b"themeFill").is_some_and(|v| v != "none")
-    {
-        return Some(ParagraphShade::Unsupported);
-    }
-    match attr(e, b"fill").as_deref() {
-        None | Some("auto") => Some(ParagraphShade::Clear),
-        Some(s) => Some(
-            parse_color(s)
-                .map(ParagraphShade::Solid)
-                .unwrap_or(ParagraphShade::Unsupported),
-        ),
-    }
+    parse_shade(e, &Theme::default())
 }
 
 pub(crate) fn paragraph_border(
@@ -775,9 +856,13 @@ pub(crate) fn paragraph_border(
 }
 
 pub fn apply_ppr(pf: &mut ParaFormat, name: &[u8], e: &BytesStart<'_>) {
+    apply_ppr_with_theme(pf, name, e, &Theme::default());
+}
+
+fn apply_ppr_with_theme(pf: &mut ParaFormat, name: &[u8], e: &BytesStart<'_>, theme: &Theme) {
     match name {
         b"shd" => {
-            if let Some(shade) = parse_paragraph_shade(e) {
+            if let Some(shade) = parse_shade(e, theme) {
                 pf.shade = Some(shade);
             }
         }
@@ -874,7 +959,12 @@ fn on_element(table: &mut StyleTable, ctx: &mut Ctx, name: &[u8], e: &BytesStart
     }
     if let Some((_, cp)) = ctx.cur_cond.as_mut() {
         match name {
+            b"pPr" => ctx.in_ppr = true,
             b"rPr" => ctx.in_rpr = true,
+            b"shd" if ctx.in_ppr && !ctx.in_rpr => {
+                cp.paragraph_shade = parse_shade(e, &ctx.theme).or(cp.paragraph_shade);
+            }
+            _ if ctx.in_ppr => {}
             _ if ctx.in_rpr => {
                 let theme = ctx.theme.clone();
                 apply_rpr(&mut cp.fmt, name, e, &theme);
@@ -885,9 +975,9 @@ fn on_element(table: &mut StyleTable, ctx: &mut Ctx, name: &[u8], e: &BytesStart
             _ if ctx.tc_mar => cp.cell.margin(name, e),
             _ if ctx.tc_borders => cp.cell.border(name, e, &ctx.theme),
             _ if ctx.tc_pr => {
-                cp.cell.property(name, e);
+                cp.cell.property(name, e, &ctx.theme);
                 if let Some(shade) = cp.cell.shade {
-                    cp.shade = shade;
+                    cp.shade = shade.rgb();
                 }
             }
             _ => {}
@@ -906,7 +996,7 @@ fn on_element(table: &mut StyleTable, ctx: &mut Ctx, name: &[u8], e: &BytesStart
                 b"tcBorders" => ctx.tc_borders = true,
                 _ if ctx.tc_mar => d.cell.margin(name, e),
                 _ if ctx.tc_borders => {}
-                _ => d.cell.property(name, e),
+                _ => d.cell.property(name, e, &ctx.theme),
             }
         }
         return;
@@ -1031,7 +1121,7 @@ fn on_element(table: &mut StyleTable, ctx: &mut Ctx, name: &[u8], e: &BytesStart
                 Some((_, d)) => &mut d.para,
                 None => &mut table.para_defaults,
             };
-            apply_ppr(tgt, name, e);
+            apply_ppr_with_theme(tgt, name, e, &ctx.theme);
         }
         _ => {
             let theme = ctx.theme.clone();
@@ -1140,7 +1230,7 @@ pub fn apply_rpr(fmt: &mut Format, name: &[u8], e: &BytesStart<'_>, theme: &Them
         b"caps" => fmt.caps = attr_bool(e),
         b"vanish" => fmt.hidden = attr_bool(e),
         b"shd" => {
-            if let Some(shade) = parse_run_shade(e, theme) {
+            if let Some(shade) = parse_shade(e, theme) {
                 fmt.shade = Some(shade);
             }
         }
@@ -1192,7 +1282,8 @@ pub fn apply_rpr(fmt: &mut Format, name: &[u8], e: &BytesStart<'_>, theme: &Them
         b"color" => {
             if let Some(v) = attr(e, b"val") {
                 // Explicit `auto` breaks color inheritance from a base style; None keeps inheriting.
-                fmt.color = if v == "auto" {
+                fmt.auto_color = v == "auto";
+                fmt.color = if fmt.auto_color {
                     Some(0)
                 } else {
                     parse_color(&v)

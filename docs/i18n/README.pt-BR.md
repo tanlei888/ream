@@ -107,6 +107,7 @@ ream --version
 |---|---|
 | `--font <path>` | Arquivo de fonte base (`.ttf`, `.ttc`, `.otf`). Precedência: `--font` > variável de ambiente `REAM_FONT` > lista de candidatos da plataforma. |
 | `--size <pt>` | Tamanho usado quando o documento não declara nenhum; padrão `10.5` pt. |
+| `--default-tab <pt>` | Intervalo de tabulação quando o documento não o define (padrão 36 pt; `21` para instalações do Word que usam 420 twips). A configuração do documento tem prioridade. |
 | `--single` | Usa uma única fonte para todos os caracteres, para comparação glifo a glifo com o Word. |
 | `--strict` | Retorna código diferente de zero diante de omissões conhecidas ou layout de texto não suportado; preserva o PDF parcial para inspeção. |
 | `--out-dir <dir>` | Diretório de saída para conversão em lote. Obrigatório com vários arquivos de entrada ou pastas; pastas são expandidas para seus `.docx` diretos (não recursivo, ordenado por caminho). Stems repetidos viram `name-2.pdf`, `name-3.pdf`. |

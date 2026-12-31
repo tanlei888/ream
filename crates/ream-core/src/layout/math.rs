@@ -63,6 +63,7 @@ impl MathBox {
             note: NO_NOTE,
             color,
             highlight: None,
+            pattern: None,
         });
     }
     /// Native PDF segment. The enclosing border box already reserved its
@@ -83,6 +84,7 @@ impl MathBox {
             note: NO_NOTE,
             color,
             highlight: None,
+            pattern: None,
         });
     }
     fn scale(&mut self, k: f32) {
@@ -132,6 +134,7 @@ fn text(
         .clamp(2., 144.);
     let mut b = MathBox::empty();
     let mut f = fmt.clone();
+    style.apply_paint(&mut f);
     f.bold = Some(style.bold);
     f.underline = None;
     f.strike = None;
@@ -206,8 +209,9 @@ fn text(
             rise: 0.,
             pos_rise: 0.,
             note: NO_NOTE,
-            color: fmt.color,
-            highlight: None,
+            color: f.text_ink(),
+            highlight: f.text_background(),
+            pattern: f.text_pattern(),
         });
         b.w += adv;
         // Mathematical binary and relation operators have visual side bearings.

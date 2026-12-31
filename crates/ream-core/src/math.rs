@@ -1,4 +1,5 @@
-use crate::model::Align;
+use crate::model::{Align, Format, Highlight, ParagraphShade};
+use crate::theme::Theme;
 use crate::xml::{attr, unescape, Reader};
 use quick_xml::events::{BytesStart, Event};
 
@@ -105,6 +106,38 @@ pub struct MathStyle {
     pub normal_text: bool,
     pub bold: bool,
     pub sz: Option<u16>,
+    pub shade: Option<ParagraphShade>,
+    pub highlight: Option<Highlight>,
+    pub color: Option<u32>,
+    pub auto_color: bool,
+}
+
+impl MathStyle {
+    pub(crate) fn apply_paint(&self, f: &mut Format) {
+        if let Some(color) = self.color {
+            f.color = Some(color);
+            f.auto_color = self.auto_color;
+        }
+        f.shade = self.shade.or(f.shade);
+        f.highlight = self.highlight.or(f.highlight);
+    }
+}
+
+impl Expr {
+    /// Word uses the first linear run for the equation band. Descending into
+    /// a fraction would incorrectly paint both operands with its numerator.
+    pub(crate) fn apply_leading_style(&self, f: &mut Format) {
+        match self {
+            Self::Display(expr) => expr.apply_leading_style(f),
+            Self::Seq(items) => {
+                if let Some(first) = items.first() {
+                    first.apply_leading_style(f);
+                }
+            }
+            Self::Text(_, style) => style.apply_paint(f),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -114,11 +147,23 @@ struct Node {
     font: Option<String>,
     text: String,
     kids: Vec<Node>,
+    paint: MathStyle,
 }
 
 impl Node {
-    fn start(e: &BytesStart<'_>) -> Self {
+    fn start(e: &BytesStart<'_>, theme: &Theme) -> Self {
+        let name = e.local_name();
+        let mut paint = MathStyle::default();
+        if matches!(name.as_ref(), b"shd" | b"highlight" | b"color") {
+            let mut f = Format::default();
+            crate::styles::apply_rpr(&mut f, name.as_ref(), e, theme);
+            paint.shade = f.shade;
+            paint.highlight = f.highlight;
+            paint.color = f.color;
+            paint.auto_color = f.auto_color;
+        }
         Node {
+            paint,
             name: e.local_name().as_ref().to_vec(),
             val: attr(e, b"val"),
             font: attr(e, b"ascii").or_else(|| attr(e, b"hAnsi")),
@@ -302,6 +347,20 @@ fn expr(n: &Node, partial: &mut bool) -> Expr {
             for pr in n.kids.iter().filter(|x| x.name == b"rPr") {
                 for k in &pr.kids {
                     match (k.name.as_slice(), k.val.as_deref()) {
+                        (b"shd", _) => {
+                            style.shade = k.paint.shade;
+                            *partial |= matches!(style.shade, Some(ParagraphShade::Unsupported));
+                        }
+                        (b"highlight", _) => {
+                            style.highlight = k.paint.highlight;
+                            *partial |=
+                                matches!(style.highlight, Some(Highlight::Unsupported) | None);
+                        }
+                        (b"color", _) => {
+                            style.color = k.paint.color;
+                            style.auto_color = k.paint.auto_color;
+                            *partial |= style.color.is_none();
+                        }
                         (b"sty", Some("p")) => style.italic = Some(false),
                         (b"scr", Some("roman")) => {}
                         (b"sty", Some("i")) => style.italic = Some(true),
@@ -1102,8 +1161,12 @@ impl Expr {
 }
 
 /// Consume exactly the outer formula. The limits cap recursive layout complexity.
-pub(crate) fn read(r: &mut Reader<'_>, start: &BytesStart<'_>) -> (Expr, bool, Option<Align>) {
-    let mut stack = vec![Node::start(start)];
+pub(crate) fn read(
+    r: &mut Reader<'_>,
+    start: &BytesStart<'_>,
+    theme: &Theme,
+) -> (Expr, bool, Option<Align>) {
+    let mut stack = vec![Node::start(start, theme)];
     let mut count = 1usize;
     let mut depth = 1usize;
     let mut overflow = false;
@@ -1119,7 +1182,7 @@ pub(crate) fn read(r: &mut Reader<'_>, start: &BytesStart<'_>) -> (Expr, bool, O
                     overflow = true;
                 }
                 if !overflow {
-                    stack.push(Node::start(&e));
+                    stack.push(Node::start(&e, theme));
                 }
             }
             Event::Empty(e) => {
@@ -1128,7 +1191,7 @@ pub(crate) fn read(r: &mut Reader<'_>, start: &BytesStart<'_>) -> (Expr, bool, O
                     overflow = true;
                 }
                 if !overflow {
-                    stack.last_mut().unwrap().kids.push(Node::start(&e));
+                    stack.last_mut().unwrap().kids.push(Node::start(&e, theme));
                 }
             }
             Event::Text(t) => {
@@ -1255,7 +1318,7 @@ mod tests {
         let Event::Start(e) = r.read_event().unwrap() else {
             panic!("root")
         };
-        read(&mut r, &e)
+        read(&mut r, &e, &Theme::default())
     }
     #[test]
     fn recognizes_fractions_scripts_radicals_and_matrix_cells() {

@@ -6,6 +6,33 @@ Format follows Keep a Changelog; versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- Paint all 23 percentage and 12 hatch patterns on text runs, paragraphs and table cells. Resolve foreground and fill colors separately, including theme modifiers. Active highlighting covers the pattern.
+- Paint run shading and highlights over tab advances, including leaders, and retain line boxes on endnote continuation pages.
+- Lay out formatted footnote separators and continuation separators with text, inline rules, spacing, backgrounds, scoped tables, selected floating objects and supported page fields. Count unsupported separator content when the separator is used; use the referencing section and column width.
+- Paint backgrounds on supported inline pictures and OMML runs, preserve transparent image compositing and source order for mixed text/image runs.
+- Add `--default-tab <pt>` and `convert_with_tab_stop` for documents that omit their default tab interval; document values always take precedence.
+
+### Fixed
+
+- Resolve explicit theme `none` as automatic instead of painting cached RGB; match Word for clear shading with automatic fill and explicit foreground.
+- Measure baseline character backgrounds against each supported linear equation’s own vertical ink envelope; keep stacked operands and raised scripts separate.
+- Choose automatic text color from the underlying run or cell fill. Preserve explicit black text on dark backgrounds.
+- Include trailing tab advances when centering and right-aligning a line. Exclude the background markers from extracted text, font subsets, hyperlink bounds and glyph counts.
+
+### Rust API
+
+- `Format` has a new `auto_color` flag, and `layout::Glyph` has a new `pattern` field. Full struct literals need `auto_color: false` (unless explicit automatic color is intended) and `pattern: None` for ordinary glyphs. `Format` literals using `..Default::default()` continue to work.
+- Complete literals for `model::Cell` require `pattern: None` and `unsupported_shade: false` for ordinary cells; `layout::Rect` requires `pattern: None`. `layout::Line` now carries `background_height` (use the intended character background height, normally the line-box height). `math::MathStyle` has `shade`, `highlight`, `color` and `auto_color`; use `..Default::default()` for default paint. Exhaustive `layout::PageGraphic` matches must cover `PatternRect`.
+- Exhaustive matches on `ParagraphShade` must handle `Pattern(ShadingPattern)`. Consumers of raw layout lines should exclude `'\t'` background markers from text extraction.
+
+### Validation
+
+- Local Windows: formatting and strict Clippy passed; 594 workspace tests passed with no failures or ignored cases. The targeted shading, footnote and tab suites also passed with three additional fonts. Word oracle checks covered 86 new fixtures, 147 theme-shading rows and the 224-document frozen regression corpus. Unsupported combinations remain explicitly scoped in the compatibility guide.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

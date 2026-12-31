@@ -27,6 +27,8 @@ fn main() -> Result<(), String> {
 }
 ```
 
+Use `ream_core::convert_with_tab_stop` with a final `fallback_tab_pt` argument when the source document omits its default tab setting and a Word-compatible fallback other than 36 pt is needed. Explicit document settings take precedence.
+
 Supply a suitable locally installed font. The diagnostics identify recognized omissions rather than certifying complete Word compatibility. Do not run untrusted documents in a privileged process without OS-level sandboxing and resource limits.
 
 The command-line application is published separately as `ream-cli`.

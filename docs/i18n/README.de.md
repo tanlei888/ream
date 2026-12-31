@@ -107,6 +107,7 @@ ream --version
 |---|---|
 | `--font <path>` | Basisschriftdatei (`.ttf`, `.ttc`, `.otf`). Rangfolge: `--font` > Umgebungsvariable `REAM_FONT` > Plattform-Kandidatenliste. |
 | `--size <pt>` | Schriftgrad, wenn das Dokument keinen angibt; Standard ist `10.5` pt. |
+| `--default-tab <pt>` | Ersatz-Tabulatorabstand, wenn das Dokument keinen vorgibt (Standard 36 pt; `21` entspricht Word-Installationen mit 420 Twips). Dokumenteinstellungen haben Vorrang. |
 | `--single` | Erzwingt eine einzige Schrift für alle Zeichen, für den Glyphen-für-Glyphe-Vergleich mit Word. |
 | `--strict` | Gibt bei bekannten Auslassungen oder nicht unterstütztem Textlayout einen von null verschiedenen Exit-Code zurück; das teilweise PDF bleibt zur Prüfung erhalten. |
 | `--out-dir <dir>` | Zielverzeichnis für die Stapelkonvertierung. Erforderlich bei mehreren Eingabedateien oder Ordnern; Ordner werden in ihre direkten `.docx`-Dateien erweitert (nicht rekursiv, pfadsortiert). Gleiche Stems werden zu `name-2.pdf`, `name-3.pdf`. |

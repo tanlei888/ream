@@ -1,5 +1,7 @@
-//! Count unsupported patterned shading only when its run reaches a printed page.
+//! Verify the paint and diagnostics independently for each visible story.
 mod common;
+#[path = "common/pdf_ops.rs"]
+mod pdf_ops;
 
 use ream_core::ConvStats;
 use std::io::Write;
@@ -10,12 +12,14 @@ const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relations
 const PATTERN: &str = r#"<w:shd w:val="pct20" w:fill="00FF00" w:color="FF0000"/>"#;
 const BODY: &str = "<w:p><w:r><w:t>X</w:t></w:r></w:p>";
 
-fn shaded(content: &str) -> String {
-    format!("<w:r><w:rPr>{PATTERN}</w:rPr>{content}</w:r>")
+const UNKNOWN: &str = r#"<w:shd w:val="unknownPattern" w:fill="00FF00" w:color="FF0000"/>"#;
+
+fn shaded(content: &str, pattern: &str) -> String {
+    format!("<w:r><w:rPr>{pattern}</w:rPr>{content}</w:r>")
 }
 
 // Each extra part uses its relationship type as both the filename stem and r:id.
-fn convert(body: &str, section: &str, parts: &[(&str, &str, &str)]) -> ConvStats {
+fn convert(body: &str, section: &str, parts: &[(&str, &str, &str)]) -> (ConvStats, usize) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("ream-shade-{}-{id}.docx", std::process::id()));
@@ -63,74 +67,87 @@ fn convert(body: &str, section: &str, parts: &[(&str, &str, &str)]) -> ConvStats
     zip.finish().unwrap();
     let font = common::font_path().expect("set REAM_TEST_FONT to a supported font");
     let stats = ream_core::convert(&path, &pdf, &font, 10.5, true).unwrap();
+    let ops = pdf_ops::page_streams(&std::fs::read(&pdf).unwrap());
+    let painted = ops.matches("0.200 0.800 0.000 rg ").count();
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(pdf).unwrap();
+    (stats, painted)
+}
+
+fn check((stats, painted): (ConvStats, usize), pattern: &str, visible: bool) -> ConvStats {
+    assert_eq!(stats.has_known_omissions(), visible && pattern == UNKNOWN);
+    assert_eq!(stats.unsupported_objects > 0, visible && pattern == UNKNOWN);
+    assert_eq!(painted > 0, visible && pattern == PATTERN);
     stats
 }
 
 #[test]
 fn first_header_and_even_footer_follow_actual_page_selection() {
-    let text = format!("<w:p>{}</w:p>", shaded("<w:t>Marker</w:t>"));
-    let header = r#"<w:headerReference w:type="first" r:id="header"/>"#;
-    let parts = [("header", "hdr", text.as_str())];
-    assert!(!convert(BODY, header, &parts).has_known_omissions());
-    let first = format!("{header}<w:titlePg/>");
-    assert!(convert(BODY, &first, &parts).unsupported_objects > 0);
+    for pattern in [PATTERN, UNKNOWN] {
+        let text = format!("<w:p>{}</w:p>", shaded("<w:t>Marker</w:t>", pattern));
+        let header = r#"<w:headerReference w:type="first" r:id="header"/>"#;
+        let parts = [("header", "hdr", text.as_str())];
+        check(convert(BODY, header, &parts), pattern, false);
+        let first = format!("{header}<w:titlePg/>");
+        check(convert(BODY, &first, &parts), pattern, true);
 
-    let footer = r#"<w:footerReference w:type="even" r:id="footer"/>"#;
-    let two_pages = format!(r#"{BODY}<w:p><w:r><w:br w:type="page"/><w:t>Y</w:t></w:r></w:p>"#);
-    let parts = [
-        ("footer", "ftr", text.as_str()),
-        ("settings", "settings", "<w:evenAndOddHeaders/>"),
-    ];
-    assert!(!convert(&two_pages, footer, &parts[..1]).has_known_omissions());
-    assert!(!convert(BODY, footer, &parts).has_known_omissions());
-    let even = convert(&two_pages, footer, &parts);
-    assert_eq!(even.pages, 2);
-    assert!(even.unsupported_objects > 0);
+        let footer = r#"<w:footerReference w:type="even" r:id="footer"/>"#;
+        let two_pages = format!(r#"{BODY}<w:p><w:r><w:br w:type="page"/><w:t>Y</w:t></w:r></w:p>"#);
+        let parts = [
+            ("footer", "ftr", text.as_str()),
+            ("settings", "settings", "<w:evenAndOddHeaders/>"),
+        ];
+        check(convert(&two_pages, footer, &parts[..1]), pattern, false);
+        check(convert(BODY, footer, &parts), pattern, false);
+        let even = check(convert(&two_pages, footer, &parts), pattern, true);
+        assert_eq!(even.pages, 2);
+    }
 }
 
 #[test]
 fn endnote_separator_requires_an_actual_continuation() {
-    let notes = |count| {
-        let body = r#"<w:p><w:r><w:t>X</w:t><w:endnoteReference w:id="1"/></w:r></w:p>"#;
-        let cont = shaded("<w:t>Continued</w:t>");
-        let lines = BODY.repeat(count);
-        let xml = format!(
-            r#"<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:endnote>
+    for pattern in [PATTERN, UNKNOWN] {
+        let notes = |count| {
+            let body = r#"<w:p><w:r><w:t>X</w:t><w:endnoteReference w:id="1"/></w:r></w:p>"#;
+            let cont = shaded("<w:t>Continued</w:t>", pattern);
+            let lines = BODY.repeat(count);
+            let xml = format!(
+                r#"<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:endnote>
                <w:endnote w:type="continuationSeparator" w:id="0"><w:p>{cont}<w:r><w:continuationSeparator/></w:r></w:p></w:endnote>
                <w:endnote w:id="1"><w:p><w:r><w:endnoteRef/></w:r></w:p>{lines}</w:endnote>"#
-        );
-        convert(body, "", &[("endnotes", "endnotes", &xml)])
-    };
-    let short = notes(1);
-    assert_eq!(short.pages, 1);
-    assert!(!short.has_known_omissions());
-    let long = notes(120);
-    assert!(long.pages > 1);
-    assert!(long.unsupported_objects > 0);
+            );
+            convert(body, "", &[("endnotes", "endnotes", &xml)])
+        };
+        let short = check(notes(1), pattern, false);
+        assert_eq!(short.pages, 1);
+        assert!(!short.has_known_omissions());
+        let long = check(notes(120), pattern, true);
+        assert!(long.pages > 1);
+    }
 }
 
 #[test]
 fn breaks_and_unbroken_soft_hyphens_have_no_shaded_advance() {
-    let measure = |control, tail: &str| {
-        let run = shaded(control);
-        let body = format!("<w:p><w:r><w:t>X</w:t></w:r>{run}<w:r><w:t>{tail}</w:t></w:r></w:p>");
-        convert(
-            &body,
-            r#"<w:pgSz w:w="4800" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#,
-            &[],
-        )
-    };
-    assert!(!measure("<w:br/>", "Y").has_known_omissions());
-    assert!(measure("<w:tab/>", "Y").unsupported_objects > 0);
-    let short = measure("<w:softHyphen/>", "Y");
-    assert_eq!(short.glyphs, 2);
-    assert!(!short.has_known_omissions());
-    let long = measure("<w:softHyphen/>", &"W".repeat(50));
-    assert!(long.lines > 1);
-    assert_eq!(long.glyphs, 52, "X, a visible hyphen, and 50 letters");
-    assert!(long.unsupported_objects > 0);
+    for pattern in [PATTERN, UNKNOWN] {
+        let measure = |control, tail: &str| {
+            let run = shaded(control, pattern);
+            let body =
+                format!("<w:p><w:r><w:t>X</w:t></w:r>{run}<w:r><w:t>{tail}</w:t></w:r></w:p>");
+            convert(
+                &body,
+                r#"<w:pgSz w:w="4800" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#,
+                &[],
+            )
+        };
+        check(measure("<w:br/>", "Y"), pattern, false);
+        check(measure("<w:tab/>", "Y"), pattern, true);
+        let short = check(measure("<w:softHyphen/>", "Y"), pattern, false);
+        assert_eq!(short.glyphs, 2);
+        assert!(!short.has_known_omissions());
+        let long = check(measure("<w:softHyphen/>", &"W".repeat(50)), pattern, true);
+        assert!(long.lines > 1);
+        assert_eq!(long.glyphs, 52, "X, a visible hyphen, and 50 letters");
+    }
 }
 
 #[test]
@@ -143,6 +160,6 @@ fn auto_fill_without_an_effective_theme_has_no_shading() {
         let body = format!(
             r#"<w:p><w:r><w:rPr><w:shd w:val="clear" w:fill="auto" {extra}/></w:rPr><w:t>X</w:t></w:r></w:p>"#
         );
-        assert!(!convert(&body, "", &[]).has_known_omissions(), "{extra}");
+        assert!(!convert(&body, "", &[]).0.has_known_omissions(), "{extra}");
     }
 }
