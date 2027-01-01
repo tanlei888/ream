@@ -7,9 +7,6 @@ on:
       - "**.md"
       - "docs/assets/**"
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/assets/**"
   workflow_dispatch:
 
 permissions:
